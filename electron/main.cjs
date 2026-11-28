@@ -7,6 +7,7 @@ let tray = null;
 let trayTimer = null;
 let serverInstance = null;
 let activePort = 4789;
+let isQuitting = false;
 
 /**
  * 生成 16x16 翡翠绿盾牌位图图标，兼容 Windows / Linux 任务栏托盘与 macOS 顶部菜单栏
@@ -42,6 +43,19 @@ async function bootEmbeddedServer() {
 }
 
 /**
+ * 显示并聚焦主窗口（不存在时新建）
+ */
+function showMainWindow() {
+  if (!mainWindow) {
+    createMainWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+/**
  * 创建原生桌面窗口（Mac 沉浸式圆角标题栏风格）
  */
 function createMainWindow() {
@@ -57,6 +71,7 @@ function createMainWindow() {
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
 
@@ -81,7 +96,7 @@ function createMainWindow() {
 }
 
 /**
- * 创建顶部菜单栏 / 系统托盘常驻小图标，实时展示累计等价花费与守护状态
+ * 创建顶部菜单栏 / 系统托盘常驻小图标，实时展示累计估算花费与守护状态
  */
 function createMenuBarTray() {
   tray = new Tray(buildShieldTrayIcon());
@@ -102,7 +117,7 @@ function createMenuBarTray() {
         tray.setTitle(`${prefix} $${snap.totals.estimatedCostUsd.toFixed(2)}`);
       }
       tray.setToolTip(
-        `Agent Warden · $${snap.totals.estimatedCostUsd.toFixed(2)} (Saved $${snap.totals.cacheSavedUsd.toFixed(2)})`
+        `Agent Warden · est. $${snap.totals.estimatedCostUsd.toFixed(2)} (cache saved $${snap.totals.cacheSavedUsd.toFixed(2)})`
       );
 
       const contextMenu = Menu.buildFromTemplate([
@@ -111,16 +126,7 @@ function createMenuBarTray() {
           enabled: false,
         },
         { type: 'separator' },
-        {
-          label: '打开 Agent Warden 控制台',
-          click: () => {
-            if (!mainWindow) createMainWindow();
-            else {
-              mainWindow.show();
-              mainWindow.focus();
-            }
-          },
-        },
+        { label: '打开 Agent Warden 控制台', click: showMainWindow },
         { type: 'separator' },
         { label: '退出 Agent Warden', role: 'quit' },
       ]);
@@ -139,30 +145,41 @@ function createMenuBarTray() {
   trayTimer = setInterval(refreshTrayStats, 5000);
 }
 
-app.whenReady().then(async () => {
-  await bootEmbeddedServer();
-  createMainWindow();
-  createMenuBarTray();
+// 只允许运行一个桌面实例，重复打开时直接唤起已有窗口，避免多实例争抢端口与运行态文件
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', showMainWindow);
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createMainWindow();
+  app.whenReady().then(async () => {
+    await bootEmbeddedServer();
+    createMainWindow();
+    createMenuBarTray();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createMainWindow();
+      }
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit();
     }
   });
-});
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
-});
-
-app.on('before-quit', async () => {
-  if (trayTimer) {
-    clearInterval(trayTimer);
-    trayTimer = null;
-  }
-  if (serverInstance) {
-    await serverInstance.stop();
-  }
-});
+  // Electron 不会等待 before-quit 中的异步任务，这里先拦下退出，关完服务再真正退出
+  app.on('before-quit', (event) => {
+    if (isQuitting || !serverInstance) {
+      return;
+    }
+    event.preventDefault();
+    isQuitting = true;
+    if (trayTimer) {
+      clearInterval(trayTimer);
+      trayTimer = null;
+    }
+    serverInstance.stop().finally(() => app.quit());
+  });
+}

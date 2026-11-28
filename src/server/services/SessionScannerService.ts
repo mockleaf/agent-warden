@@ -11,12 +11,14 @@ import {
 } from '../../shared/types.js';
 import { AntigravityLogParser } from './AntigravityLogParser.js';
 import { ClaudeLogParser } from './ClaudeLogParser.js';
-import { CodexLogParser } from './CodexLogParser.js';
+import { CodexLogParser, CodexRawSession } from './CodexLogParser.js';
+import { CodexSessionAssembler } from './CodexSessionAssembler.js';
+import { FileScanHelper } from './FileScanHelper.js';
 
 interface CachedFileEntry {
   mtimeMs: number;
   loopThreshold: number;
-  summary: SessionSummary | null;
+  value: unknown;
 }
 
 /**
@@ -51,20 +53,31 @@ export class SessionScannerService {
     const visitedFiles = new Set<string>();
 
     const codexTitles = this.codexParser.loadThreadTitles();
+    const codexRaws: CodexRawSession[] = [];
     for (const file of this.codexParser.listSessionFiles()) {
       visitedFiles.add(file);
-      const parsed = this.readWithCache(file, policy.loopThreshold, () =>
-        this.codexParser.parseSessionFile(file, codexTitles, policy.loopThreshold)
+      // Codex 原始素材与死循环阈值无关，缓存键固定为 0
+      const raw = this.readWithCache<CodexRawSession>(file, 0, () =>
+        this.codexParser.parseSessionFile(file, codexTitles)
       );
-      if (parsed && parsed.totalTokens > 0) {
-        sessions.push(parsed);
+      if (raw) {
+        codexRaws.push(raw);
+      }
+    }
+    // 跨文件全局去重后再计费，避免分叉子文件重复计入父会话历史
+    for (const summary of CodexSessionAssembler.assemble(codexRaws, policy.loopThreshold)) {
+      if (summary.totalTokens > 0) {
+        sessions.push(summary);
       }
     }
 
     for (const file of this.claudeParser.listSessionFiles()) {
       visitedFiles.add(file);
-      const parsed = this.readWithCache(file, policy.loopThreshold, () =>
-        this.claudeParser.parseSessionFile(file, policy.loopThreshold)
+      const parsed = this.readWithCache<SessionSummary>(
+        file,
+        policy.loopThreshold,
+        () => this.claudeParser.parseSessionFile(file, policy.loopThreshold),
+        SessionScannerService.refreshActiveFlag
       );
       if (parsed && parsed.totalTokens > 0) {
         sessions.push(parsed);
@@ -73,8 +86,11 @@ export class SessionScannerService {
 
     for (const file of this.antigravityParser.listSessionFiles()) {
       visitedFiles.add(file);
-      const parsed = this.readWithCache(file, policy.loopThreshold, () =>
-        this.antigravityParser.parseSessionFile(file, policy.loopThreshold)
+      const parsed = this.readWithCache<SessionSummary>(
+        file,
+        policy.loopThreshold,
+        () => this.antigravityParser.parseSessionFile(file, policy.loopThreshold),
+        SessionScannerService.refreshActiveFlag
       );
       if (parsed && parsed.totalTokens > 0) {
         sessions.push(parsed);
@@ -105,25 +121,34 @@ export class SessionScannerService {
   }
 
   /**
+   * 命中缓存时刷新会话的“近期活跃”标记（活跃状态随时间变化，不能直接沿用缓存值）
+   */
+  private static refreshActiveFlag(summary: SessionSummary, mtimeMs: number): void {
+    summary.isActive = Date.now() - mtimeMs < 15 * 60 * 1000;
+  }
+
+  /**
    * 基于文件修改时间戳的增量缓存读取，未改动过的历史大文件无需重复解析
    */
-  private readWithCache(
+  private readWithCache<T>(
     filePath: string,
     loopThreshold: number,
-    parseFn: () => SessionSummary | null
-  ): SessionSummary | null {
+    parseFn: () => T | null,
+    onCacheHit?: (value: T, mtimeMs: number) => void
+  ): T | null {
     try {
       const stat = fs.statSync(filePath);
       const cached = this.fileCache.get(filePath);
       if (cached && cached.mtimeMs === stat.mtimeMs && cached.loopThreshold === loopThreshold) {
-        if (cached.summary) {
-          cached.summary.isActive = Date.now() - stat.mtimeMs < 15 * 60 * 1000;
+        const value = cached.value as T | null;
+        if (value && onCacheHit) {
+          onCacheHit(value, stat.mtimeMs);
         }
-        return cached.summary;
+        return value;
       }
-      const summary = parseFn();
-      this.fileCache.set(filePath, { mtimeMs: stat.mtimeMs, loopThreshold, summary });
-      return summary;
+      const value = parseFn();
+      this.fileCache.set(filePath, { mtimeMs: stat.mtimeMs, loopThreshold, value });
+      return value;
     } catch {
       return null;
     }
@@ -149,10 +174,12 @@ export class SessionScannerService {
     const dailyMap = new Map<string, DailyUsagePoint>();
     const allRisks: RiskFinding[] = [];
 
-    // 预填充最近连续 14 个自然日坐标轴，避免仅有少数几天活跃时柱状图跨度失真
+    // 预填充最近连续 14 个本地自然日坐标轴（按本机时区分天，避免东八区凌晨用量被算到前一天）
     for (let offset = 13; offset >= 0; offset--) {
-      const d = new Date(Date.now() - offset * 24 * 60 * 60 * 1000);
-      const key = d.toISOString().slice(0, 10);
+      const d = new Date();
+      d.setHours(12, 0, 0, 0);
+      d.setDate(d.getDate() - offset);
+      const key = FileScanHelper.toLocalDateKey(d);
       dailyMap.set(key, { date: key, costUsd: 0, savedUsd: 0, tokens: 0, sessions: 0 });
     }
 
@@ -207,7 +234,7 @@ export class SessionScannerService {
         });
       }
 
-      const dayKey = (s.updatedAt || '').slice(0, 10);
+      const dayKey = FileScanHelper.toLocalDateKey(s.updatedAt);
       if (/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) {
         const dayItem = dailyMap.get(dayKey);
         if (dayItem) {

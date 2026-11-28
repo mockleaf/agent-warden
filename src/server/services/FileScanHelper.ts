@@ -222,4 +222,20 @@ export class FileScanHelper {
 
     return current;
   }
+
+  /**
+   * 将时间转换为本机时区的 YYYY-MM-DD 日期键（不用 toISOString，避免按 UTC 错分天）
+   */
+  public static toLocalDateKey(input: string | number | Date): string {
+    if (input === '' || input === undefined || input === null) {
+      return '';
+    }
+    const d = new Date(input);
+    if (Number.isNaN(d.getTime())) {
+      return '';
+    }
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${d.getFullYear()}-${month}-${day}`;
+  }
 }

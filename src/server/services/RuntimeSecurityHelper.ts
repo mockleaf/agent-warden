@@ -102,7 +102,7 @@ export class RuntimeSecurityHelper {
   }
 
   /**
-   * 读取当前活跃守护进程端口，未找到时回退默认端口 4789
+   * 读取当前活跃守护进程端口；记录的进程已退出或文件缺失时回退默认端口 4789
    */
   public static readRuntimePort(
     fallbackPort = 4789,
@@ -113,11 +113,51 @@ export class RuntimeSecurityHelper {
       if (!fs.existsSync(runtimePath)) {
         return fallbackPort;
       }
-      const raw = JSON.parse(fs.readFileSync(runtimePath, 'utf8')) as { port?: unknown };
+      const raw = JSON.parse(fs.readFileSync(runtimePath, 'utf8')) as { port?: unknown; pid?: unknown };
       const parsedPort = Number(raw.port);
-      return Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : fallbackPort;
+      if (!Number.isInteger(parsedPort) || parsedPort <= 0 || parsedPort > 65535) {
+        return fallbackPort;
+      }
+      if (!RuntimeSecurityHelper.isProcessAlive(Number(raw.pid))) {
+        return fallbackPort;
+      }
+      return parsedPort;
     } catch {
       return fallbackPort;
+    }
+  }
+
+  /**
+   * 服务退出时清理运行态文件（仅当文件记录的是当前进程时才删除，避免误删其他实例的记录）
+   */
+  public static clearRuntimePort(configDir = path.join(os.homedir(), '.agent-warden')): void {
+    try {
+      const runtimePath = path.join(configDir, 'runtime.json');
+      if (!fs.existsSync(runtimePath)) {
+        return;
+      }
+      const raw = JSON.parse(fs.readFileSync(runtimePath, 'utf8')) as { pid?: unknown };
+      if (Number(raw.pid) === process.pid) {
+        fs.unlinkSync(runtimePath);
+      }
+    } catch {
+      // 忽略清理失败
+    }
+  }
+
+  /**
+   * 判断指定进程是否仍在运行（signal 0 只做存在性检查，不会真正发送信号）
+   */
+  private static isProcessAlive(pid: number): boolean {
+    if (!Number.isInteger(pid) || pid <= 0) {
+      return false;
+    }
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      // EPERM 表示进程存在但属于其他用户
+      return (err as NodeJS.ErrnoException).code === 'EPERM';
     }
   }
 }

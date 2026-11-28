@@ -47,7 +47,7 @@ async function main(): Promise<void> {
     console.log(`\n🛡️  Agent Warden — 本地 AI 安全与账单速览`);
     console.log(`────────────────────────────────────────────`);
     console.log(`已扫描本地会话 : ${snap.totals.sessionCount} 个 (${snap.totals.activeSessionCount} 个近期活跃)`);
-    console.log(`等价累计消耗   : $${snap.totals.estimatedCostUsd.toFixed(2)} USD`);
+    console.log(`估算等价消耗   : $${snap.totals.estimatedCostUsd.toFixed(2)} USD（内置估算单价，可在 ~/.agent-warden/pricing.json 自定义）`);
     console.log(`缓存命中省下   : $${snap.totals.cacheSavedUsd.toFixed(2)} USD`);
     console.log(
       `发现风险项     : 死循环 ${snap.totals.loopCount} 次 | 敏感凭证 ${snap.totals.secretAccessCount} 次 | 高危命令 ${snap.totals.dangerousCommandCount} 次\n`
@@ -60,6 +60,13 @@ async function main(): Promise<void> {
   const actualPort = await server.start(preferredPort, true, true);
   const url = `http://127.0.0.1:${actualPort}`;
   console.log(`🛡️  Agent Warden 已启动: ${url}`);
+
+  // Ctrl+C 或被终止时清理运行态文件，避免钩子读到失效端口
+  const shutdown = () => {
+    void server.stop().finally(() => process.exit(0));
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 
   if (!args.includes('--no-open')) {
     openBrowserCrossPlatform(url);

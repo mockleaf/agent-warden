@@ -4,6 +4,8 @@ export interface ToolCallSample {
   toolName: string;
   rawInput: string;
   timestamp: string;
+  /** 工具调用唯一 ID（如 Codex call_id），用于跨文件去重 */
+  callId?: string;
 }
 
 export interface SingleCheckEvaluation {

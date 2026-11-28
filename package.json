@@ -1,16 +1,22 @@
 {
   "name": "agent-warden",
   "version": "0.1.0",
-  "description": "Local flight recorder, token cost radar & runaway loop firewall for AI coding agents (Claude Code, Codex, Antigravity).",
+  "description": "Local flight recorder, token cost estimator & runaway-action firewall for AI coding agents (Claude Code, Codex, Antigravity).",
   "license": "MIT",
+  "author": "mock",
   "type": "module",
   "main": "electron/main.cjs",
+  "packageManager": "pnpm@11.29.0",
+  "engines": {
+    "node": ">=20"
+  },
   "bin": {
     "warden": "./dist-server/cli/warden.js"
   },
   "files": [
     "dist-ui",
     "dist-server",
+    "!dist-server/tests",
     "electron",
     "README.md",
     "README.zh-CN.md",
@@ -23,6 +29,8 @@
     "build": "pnpm run build:ui && pnpm run build:server",
     "start": "pnpm run build && node dist-server/cli/warden.js serve",
     "desktop": "pnpm run build && electron .",
+    "dist": "pnpm run build && electron-builder",
+    "dist:dir": "pnpm run build && electron-builder --dir",
     "test": "pnpm run build:server && node --test dist-server/tests/warden.test.js"
   },
   "keywords": [
@@ -35,11 +43,6 @@
     "local-first",
     "mcp"
   ],
-  "dependencies": {
-    "lucide-react": "^0.475.0",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0"
-  },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.9",
     "@types/node": "^22.13.5",
@@ -48,9 +51,52 @@
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^9.1.2",
     "electron": "^34.2.0",
+    "electron-builder": "^26.18.0",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
     "tailwindcss": "^4.0.9",
     "tsx": "^4.19.3",
     "typescript": "^5.7.3",
     "vite": "^6.2.0"
+  },
+  "build": {
+    "appId": "dev.agentwarden.desktop",
+    "productName": "Agent Warden",
+    "electronDist": "node_modules/electron/dist",
+    "files": [
+      "dist-ui/**",
+      "dist-server/**",
+      "!dist-server/tests/**",
+      "electron/**",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "dist-server/**"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.developer-tools"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Development"
+    },
+    "publish": {
+      "provider": "github",
+      "releaseType": "draft"
+    }
   }
 }

@@ -90,31 +90,28 @@ export class FirewallService {
   }
 
   /**
-   * 生成可直接粘贴到 Claude Code 与 Codex 的 PreToolUse 钩子配置片段
+   * 生成可直接粘贴到 Claude Code 与 Codex 的 PreToolUse 钩子配置片段。
+   * 两者均采用 { matcher?, hooks: [{ type: 'command', command, timeout }] } 嵌套结构；
+   * 桌面安装包内脚本位于 app.asar 中无法被 node 直接执行，需改指向解包目录 app.asar.unpacked。
    */
   public buildHookSnippets(projectRootPath: string): DashboardSnapshot['hookSnippets'] {
-    const cliScript = path.join(projectRootPath, 'dist-server', 'cli', 'warden.js');
+    const cliScript = path
+      .join(projectRootPath, 'dist-server', 'cli', 'warden.js')
+      .replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
     const wardenBinCommand = `node "${cliScript}" hook`;
+    // 人工审批最长等待 15 秒，钩子超时留出余量
+    const hookEntry = { type: 'command', command: wardenBinCommand, timeout: 30 };
 
     const claudeObj = {
       hooks: {
-        PreToolUse: [
-          {
-            matcher: 'Bash|Read|Edit|Write',
-            hooks: [{ type: 'command', command: wardenBinCommand }],
-          },
-        ],
+        PreToolUse: [{ matcher: 'Bash|Read|Edit|Write', hooks: [hookEntry] }],
       },
     };
 
+    // 不写 matcher 表示拦截全部工具调用（与 Codex 官方示例及本机现有配置一致）
     const codexObj = {
       hooks: {
-        PreToolUse: [
-          {
-            matcher: '.*',
-            command: wardenBinCommand,
-          },
-        ],
+        PreToolUse: [{ hooks: [hookEntry] }],
       },
     };
 

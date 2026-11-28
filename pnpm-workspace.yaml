@@ -1,3 +1,5 @@
 allowBuilds:
   electron: true
   esbuild: true
+  # 仅 Windows Squirrel 安装器使用，本项目打包用 NSIS，不需要执行它的安装脚本
+  electron-winstaller: false

@@ -1,3 +1,7 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 export interface ModelRate {
   /** 每百万普通输入 Token 单价（美元） */
   inputPerMillion: number;
@@ -10,82 +14,115 @@ export interface ModelRate {
 }
 
 /**
- * 多模型等价 API 账单与缓存节省计算器
+ * 用户自定义单价规则：模型名包含 match 子串（不区分大小写）即命中
+ */
+export interface PricingOverrideRule extends ModelRate {
+  match: string;
+}
+
+/**
+ * 多模型等价 API 账单与缓存节省估算器。
+ * 内置单价只是粗略估算值，用户可在 ~/.agent-warden/pricing.json 中按模型覆盖。
  */
 export class PricingCalculator {
+  private static configDir = path.join(os.homedir(), '.agent-warden');
+  private static overrideCache: { mtimeMs: number; rules: PricingOverrideRule[] } | null = null;
+
   /**
-   * 根据模型名称匹配近似公开 API 费率
+   * 切换自定义单价配置目录（主要用于测试隔离）
+   */
+  public static setConfigDir(dir: string): void {
+    PricingCalculator.configDir = dir;
+    PricingCalculator.overrideCache = null;
+  }
+
+  /**
+   * 读取 pricing.json 中的自定义单价规则（按文件修改时间缓存，格式非法的规则会被忽略）
+   */
+  public static loadOverrideRules(): PricingOverrideRule[] {
+    const filePath = path.join(PricingCalculator.configDir, 'pricing.json');
+    try {
+      if (!fs.existsSync(filePath)) {
+        PricingCalculator.overrideCache = null;
+        return [];
+      }
+      const mtimeMs = fs.statSync(filePath).mtimeMs;
+      if (PricingCalculator.overrideCache && PricingCalculator.overrideCache.mtimeMs === mtimeMs) {
+        return PricingCalculator.overrideCache.rules;
+      }
+
+      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as { rules?: unknown };
+      const rules: PricingOverrideRule[] = [];
+      if (Array.isArray(raw.rules)) {
+        for (const item of raw.rules as Array<Record<string, unknown>>) {
+          const isValidNumber = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+          if (
+            typeof item.match === 'string' &&
+            item.match.trim() &&
+            isValidNumber(item.inputPerMillion) &&
+            isValidNumber(item.cachedInputPerMillion) &&
+            isValidNumber(item.outputPerMillion)
+          ) {
+            rules.push({
+              match: item.match.trim().toLowerCase(),
+              inputPerMillion: item.inputPerMillion as number,
+              cachedInputPerMillion: item.cachedInputPerMillion as number,
+              outputPerMillion: item.outputPerMillion as number,
+              contextWindow: isValidNumber(item.contextWindow) ? (item.contextWindow as number) : 200_000,
+            });
+          }
+        }
+      }
+      PricingCalculator.overrideCache = { mtimeMs, rules };
+      return rules;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * 根据模型名称匹配单价：先查用户自定义规则，再按内置估算规则（轻量型号优先于同品牌通用型号）
    */
   public static getRateForModel(modelName: string): ModelRate {
     const normalized = (modelName || '').toLowerCase();
 
+    for (const rule of PricingCalculator.loadOverrideRules()) {
+      if (normalized.includes(rule.match)) {
+        return {
+          inputPerMillion: rule.inputPerMillion,
+          cachedInputPerMillion: rule.cachedInputPerMillion,
+          outputPerMillion: rule.outputPerMillion,
+          contextWindow: rule.contextWindow,
+        };
+      }
+    }
+
     if (normalized.includes('opus')) {
-      return {
-        inputPerMillion: 15.0,
-        cachedInputPerMillion: 1.5,
-        outputPerMillion: 75.0,
-        contextWindow: 200_000,
-      };
+      return { inputPerMillion: 15.0, cachedInputPerMillion: 1.5, outputPerMillion: 75.0, contextWindow: 200_000 };
     }
-
-    // 先匹配轻量型号 haiku，避免被后续通用的 claude 分支提前拦截
     if (normalized.includes('haiku')) {
-      return {
-        inputPerMillion: 0.8,
-        cachedInputPerMillion: 0.08,
-        outputPerMillion: 4.0,
-        contextWindow: 200_000,
-      };
+      return { inputPerMillion: 0.8, cachedInputPerMillion: 0.08, outputPerMillion: 4.0, contextWindow: 200_000 };
     }
-
     if (normalized.includes('claude') || normalized.includes('sonnet')) {
-      return {
-        inputPerMillion: 3.0,
-        cachedInputPerMillion: 0.3,
-        outputPerMillion: 15.0,
-        contextWindow: 200_000,
-      };
+      return { inputPerMillion: 3.0, cachedInputPerMillion: 0.3, outputPerMillion: 15.0, contextWindow: 200_000 };
     }
-
-    if (normalized.includes('codex') || normalized.includes('gpt-5') || normalized.includes('o3')) {
-      return {
-        inputPerMillion: 2.0,
-        cachedInputPerMillion: 0.5,
-        outputPerMillion: 8.0,
-        contextWindow: 272_000,
-      };
-    }
-
-    // 先匹配轻量型号 flash，避免被后续通用的 gemini 分支提前拦截
     if (normalized.includes('flash')) {
-      return {
-        inputPerMillion: 0.3,
-        cachedInputPerMillion: 0.075,
-        outputPerMillion: 2.5,
-        contextWindow: 1_000_000,
-      };
+      return { inputPerMillion: 0.3, cachedInputPerMillion: 0.075, outputPerMillion: 2.5, contextWindow: 1_000_000 };
     }
-
-    if (normalized.includes('gemini') || normalized.includes('carbon') || normalized.includes('pro')) {
-      return {
-        inputPerMillion: 2.0,
-        cachedInputPerMillion: 0.25,
-        outputPerMillion: 10.0,
-        contextWindow: 1_000_000,
-      };
+    if (normalized.includes('gemini')) {
+      return { inputPerMillion: 2.0, cachedInputPerMillion: 0.25, outputPerMillion: 10.0, contextWindow: 1_000_000 };
+    }
+    // 覆盖 gpt-5.x / gpt-6.x / codex / o 系列等 OpenAI 模型
+    if (/\bgpt-|codex|\bo[1-9]\b/.test(normalized)) {
+      return { inputPerMillion: 2.0, cachedInputPerMillion: 0.5, outputPerMillion: 8.0, contextWindow: 272_000 };
     }
 
     // 兜底通用主流大模型均价
-    return {
-      inputPerMillion: 2.5,
-      cachedInputPerMillion: 0.35,
-      outputPerMillion: 10.0,
-      contextWindow: 200_000,
-    };
+    return { inputPerMillion: 2.5, cachedInputPerMillion: 0.35, outputPerMillion: 10.0, contextWindow: 200_000 };
   }
 
   /**
-   * 计算等价花费与缓存命中省下的金额
+   * 计算估算花费与缓存命中省下的金额
    * @param uncachedInputTokens 未命中缓存的新增输入字数
    * @param cachedInputTokens 命中缓存复用的输入字数
    * @param outputTokens 模型生成（含思考推理）输出字数

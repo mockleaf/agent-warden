@@ -197,6 +197,7 @@ export const FirewallTab: React.FC<FirewallTabProps> = ({
                 <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-slate-300">
                   {hookSnippets.codexHooksJson}
                 </pre>
+                <p className="mt-2 text-[11px] text-amber-300/80">{t.codexTrustNote}</p>
               </div>
             </div>
           </div>

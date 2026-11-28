@@ -40,7 +40,8 @@ export class AntigravityLogParser {
   }
 
   /**
-   * 解析单个 Antigravity 会话日志
+   * 解析单个 Antigravity 会话日志。
+   * 注意：实测 input_tokens 与 cache_read_tokens 是分开计数的（缓存读取量常大于输入量），二者相加才是完整输入。
    */
   public parseSessionFile(filePath: string, loopThreshold: number): SessionSummary | null {
     const rows = FileScanHelper.readJsonLines(filePath);
@@ -59,7 +60,7 @@ export class AntigravityLogParser {
     let firstPrompt = '';
     let projectPath = 'Antigravity Workspace';
     let turnCount = 0;
-    let totalInput = 0;
+    let uncachedInput = 0;
     let cachedInput = 0;
     let outputTokens = 0;
     let peakContextTokens = 0;
@@ -93,13 +94,10 @@ export class AntigravityLogParser {
         const cacheRead = Number(row.cache_read_tokens || 0);
         const out = Number(row.output_tokens || 0);
 
-        totalInput += inp;
+        uncachedInput += inp;
         cachedInput += cacheRead;
         outputTokens += out;
-
-        if (inp > peakContextTokens) {
-          peakContextTokens = inp;
-        }
+        peakContextTokens = Math.max(peakContextTokens, inp + cacheRead);
 
         if (Array.isArray(row.tool_calls)) {
           for (const tc of row.tool_calls as Array<Record<string, unknown>>) {
@@ -132,10 +130,9 @@ export class AntigravityLogParser {
               }
             }
 
-            const rawArgs = JSON.stringify(argObj || '');
             toolCalls.push({
               toolName,
-              rawInput: rawArgs,
+              rawInput: JSON.stringify(argObj || ''),
               timestamp: ts || new Date().toISOString(),
             });
           }
@@ -153,7 +150,7 @@ export class AntigravityLogParser {
       // 忽略状态读取错误
     }
 
-    const uncachedInput = Math.max(0, totalInput - cachedInput);
+    const totalInput = uncachedInput + cachedInput;
     const costInfo = PricingCalculator.calculateCost(model, uncachedInput, cachedInput, outputTokens);
     const projectName = FileScanHelper.extractProjectName(projectPath);
     const title = FileScanHelper.cleanTitle(firstPrompt, `Antigravity · ${projectName}`);

@@ -3,14 +3,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { HookRunner } from '../cli/HookRunner.js';
 import { WardenServer } from '../server/WardenServer.js';
 import { AntigravityLogParser } from '../server/services/AntigravityLogParser.js';
 import { CodexLogParser } from '../server/services/CodexLogParser.js';
+import { CodexSessionAssembler } from '../server/services/CodexSessionAssembler.js';
 import { FileScanHelper } from '../server/services/FileScanHelper.js';
 import { FirewallService } from '../server/services/FirewallService.js';
 import { PricingCalculator } from '../server/services/PricingCalculator.js';
 import { RiskDetector } from '../server/services/RiskDetector.js';
 import { RuntimeSecurityHelper } from '../server/services/RuntimeSecurityHelper.js';
+
+// 所有单价相关测试都指向空的临时配置目录，避免受本机 ~/.agent-warden/pricing.json 影响
+const isolatedPricingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-pricing-empty-'));
+PricingCalculator.setConfigDir(isolatedPricingDir);
 
 test('PricingCalculator 应准确折算花费与缓存省下金额（含 Haiku 与 Flash 轻量分支）', () => {
   const res = PricingCalculator.calculateCost('gpt-5-codex', 100_000, 900_000, 50_000);
@@ -23,6 +29,31 @@ test('PricingCalculator 应准确折算花费与缓存省下金额（含 Haiku �
 
   const flashRes = PricingCalculator.calculateCost('gemini-2.5-flash', 1_000_000, 0, 0);
   assert.equal(flashRes.estimatedCostUsd, 0.3);
+
+  // gpt-6 系列应归入 OpenAI 分档而不是落到兜底价
+  assert.equal(PricingCalculator.calculateCost('gpt-6-astra', 1_000_000, 0, 0).estimatedCostUsd, 2);
+});
+
+test('PricingCalculator 支持 pricing.json 自定义单价覆盖', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-pricing-'));
+  fs.writeFileSync(
+    path.join(tmpDir, 'pricing.json'),
+    JSON.stringify({
+      rules: [
+        { match: 'gpt-6', inputPerMillion: 10, cachedInputPerMillion: 1, outputPerMillion: 40 },
+        { match: 'broken-rule', inputPerMillion: 'abc' },
+      ],
+    })
+  );
+  PricingCalculator.setConfigDir(tmpDir);
+  try {
+    assert.equal(PricingCalculator.calculateCost('gpt-6-astra', 1_000_000, 0, 0).estimatedCostUsd, 10);
+    assert.equal(PricingCalculator.calculateCost('gpt-5.5', 1_000_000, 0, 0).estimatedCostUsd, 2, '未命中规则时仍用内置单价');
+    assert.equal(PricingCalculator.loadOverrideRules().length, 1, '格式非法的规则应被忽略');
+  } finally {
+    PricingCalculator.setConfigDir(isolatedPricingDir);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('FileScanHelper.cleanTitle 应对首句提问中的敏感密钥自动脱敏', () => {
@@ -32,38 +63,47 @@ test('FileScanHelper.cleanTitle 应对首句提问中的敏感密钥自动脱敏
   assert.ok(title.includes('REDACTED'));
 });
 
-test('CodexLogParser 分叉子文件应保持独立 ID 且不重复累加父会话累计字数', () => {
+test('CodexSessionAssembler 跨文件去重：分叉子文件复制的父会话记录不重复计费', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-codex-fork-'));
-  const forkFile = path.join(tmpDir, 'rollout-2026-11-28-parent123_child456.jsonl');
-  const lines = [
-    JSON.stringify({
-      timestamp: '2026-11-28T10:00:00Z',
-      type: 'session_meta',
-      payload: { id: 'parent123', cwd: '/Users/demo/my-app' },
-    }),
+  const meta = JSON.stringify({
+    timestamp: '2026-11-28T10:00:00Z',
+    type: 'session_meta',
+    payload: { id: 'parent123', cwd: '/Users/demo/my-app' },
+  });
+  const usage = (id: string, input: number, output: number) =>
     JSON.stringify({
       timestamp: '2026-11-28T10:00:05Z',
       type: 'token_usage_record',
-      payload: {
-        response_id: 'resp-child-1',
-        usage: { input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 500, reasoning_output_tokens: 0 },
-        thread_token_usage: {
-          input_tokens: 99000,
-          cached_input_tokens: 80000,
-          output_tokens: 15000,
-          reasoning_output_tokens: 0,
-        },
-      },
-    }),
-  ];
-  fs.writeFileSync(forkFile, lines.join('\n'), 'utf8');
+      payload: { response_id: id, usage: { input_tokens: input, cached_input_tokens: 0, output_tokens: output } },
+    });
+  const call = (callId: string) =>
+    JSON.stringify({
+      timestamp: '2026-11-28T10:00:06Z',
+      type: 'response_item',
+      payload: { type: 'function_call', name: 'shell', call_id: callId, arguments: '{"command":"ls"}' },
+    });
+
+  const parentFile = path.join(tmpDir, 'rollout-2026-11-28T10-00-00-parent123.jsonl');
+  const childFile = path.join(tmpDir, 'rollout-2026-11-28T10-00-00-parent123_child456.jsonl');
+  fs.writeFileSync(parentFile, [meta, usage('resp-1', 1000, 100), usage('resp-2', 2000, 200), call('c1')].join('\n'));
+  // 子文件整段复制父会话历史后，再追加自己的新增记录
+  fs.writeFileSync(
+    childFile,
+    [meta, usage('resp-1', 1000, 100), usage('resp-2', 2000, 200), call('c1'), usage('resp-3', 500, 50), call('c2')].join('\n')
+  );
 
   const parser = new CodexLogParser(tmpDir);
-  const summary = parser.parseSessionFile(forkFile, new Map([['parent123', '父任务标题']]), 3);
-  assert.ok(summary);
-  assert.notEqual(summary.id, 'parent123', '分叉子文件不应直接复用父 ID');
-  assert.equal(summary.title, '父任务标题', '分叉子文件仍应能继承可读标题');
-  assert.equal(summary.inputTokens, 2000, '未截断的子文件应只统计自身增量而不重复计入父级 99000');
+  const titles = new Map([['parent123', '父任务标题']]);
+  const raws = [childFile, parentFile].map((f) => parser.parseSessionFile(f, titles)).filter((r) => r !== null);
+  const summaries = CodexSessionAssembler.assemble(raws, 3);
+
+  const parent = summaries.find((s) => s.id === 'parent123');
+  const child = summaries.find((s) => s.id !== 'parent123');
+  assert.ok(parent && child);
+  assert.equal(parent.inputTokens, 3000);
+  assert.equal(child.inputTokens, 500, '子文件只计自身新增的 resp-3');
+  assert.equal(child.toolCallCount, 1, '子文件只计自身新增的工具调用');
+  assert.equal(child.title, '父任务标题', '分叉子文件仍应继承可读标题');
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
@@ -95,6 +135,10 @@ test('AntigravityLogParser 应能从工具调用路径反推真实项目名并�
   const summary = parser.parseSessionFile(transcriptFile, 3);
   assert.ok(summary);
   assert.ok(summary.projectPath.includes('order-service'), '应跳过 .agents 隐藏目录并定位到真实业务目录');
+  // 输入与缓存读取分开计数：完整输入 = 5000 + 3000
+  assert.equal(summary.inputTokens, 8000);
+  assert.equal(summary.cachedInputTokens, 3000);
+  assert.equal(summary.peakContextTokens, 8000);
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
@@ -275,4 +319,50 @@ test('WardenServer 拦截跨站 Origin、非法 Content-Type、路径穿越并�
     await srv2.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('钩子配置符合 Claude / Codex 嵌套 hooks 结构，安装包路径指向解包目录', () => {
+  const fw = new FirewallService(fs.mkdtempSync(path.join(os.tmpdir(), 'warden-hook-')));
+  const asarRoot = path.join('/Applications', 'Agent Warden.app', 'Contents', 'Resources', 'app.asar');
+  const snippets = fw.buildHookSnippets(asarRoot);
+
+  const codex = JSON.parse(snippets.codexHooksJson);
+  assert.equal(codex.hooks.PreToolUse[0].hooks[0].type, 'command');
+  assert.equal(codex.hooks.PreToolUse[0].matcher, undefined);
+  assert.ok(codex.hooks.PreToolUse[0].hooks[0].command.includes('app.asar.unpacked'));
+
+  const claude = JSON.parse(snippets.claudeSettingsJson);
+  assert.equal(claude.hooks.PreToolUse[0].hooks[0].type, 'command');
+  assert.equal(claude.hooks.PreToolUse[0].hooks[0].timeout, 30);
+});
+
+test('HookRunner 能区分 Codex 与 Claude Code 的钩子输入', () => {
+  assert.equal(HookRunner.detectProvider({ cwd: '/w', transcript_path: '/Users/a/.codex/sessions/x.jsonl' }), 'codex');
+  assert.equal(HookRunner.detectProvider({ cwd: '/w', model: 'gpt-6-astra' }), 'codex');
+  assert.equal(HookRunner.detectProvider({ cwd: '/w', transcript_path: '/Users/a/.claude/projects/x.jsonl' }), 'claude');
+});
+
+test('toLocalDateKey 按本机时区分天，而不是按 UTC', () => {
+  const localMidnight = new Date(2026, 10, 28, 0, 30);
+  assert.equal(FileScanHelper.toLocalDateKey(localMidnight), '2026-11-28');
+  assert.equal(FileScanHelper.toLocalDateKey(''), '');
+  assert.equal(FileScanHelper.toLocalDateKey('not-a-date'), '');
+});
+
+test('runtime.json 记录的进程已退出时回退默认端口，且只清理本进程写入的记录', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-runtime-'));
+  const runtimePath = path.join(tmpDir, 'runtime.json');
+
+  fs.writeFileSync(runtimePath, JSON.stringify({ port: 5555, pid: 999_999 }));
+  assert.equal(RuntimeSecurityHelper.readRuntimePort(4789, tmpDir), 4789, '进程不存在时不应使用失效端口');
+
+  RuntimeSecurityHelper.clearRuntimePort(tmpDir);
+  assert.ok(fs.existsSync(runtimePath), '其他进程写入的记录不应被删除');
+
+  RuntimeSecurityHelper.writeRuntimePort(6666, tmpDir);
+  assert.equal(RuntimeSecurityHelper.readRuntimePort(4789, tmpDir), 6666);
+  RuntimeSecurityHelper.clearRuntimePort(tmpDir);
+  assert.ok(!fs.existsSync(runtimePath), '本进程写入的记录应在退出时清理');
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });

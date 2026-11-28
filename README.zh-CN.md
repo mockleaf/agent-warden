@@ -1,44 +1,80 @@
 # 🛡️ Agent Warden（中文说明）
 
-**本地 AI 编程助手的行车记录仪、账单雷达与防闯祸防火墙。**
+**本地 AI 编程助手的行车记录仪、账单估算与防闯祸防火墙。**
 
 [English](./README.md) | 简体中文
 
-当你用 **Orca**、**T3 Code**、**Claude Code**、**Codex** 或 **Antigravity** 同时跑多个 AI 自动写代码时，最怕三件事：**报错死循环半夜烧光额度、AI 偷偷读取 `.env` 生产密钥、误敲 `rm -rf` 删库删目录**。
+同时跑多个 AI 编程助手时（直接用，或通过多 Agent 工作台），最常见的三类事故是：反复重试同一个失败命令空烧额度、读取了 `.env` 或私钥、执行了 `rm -rf` 这类不可逆操作。
 
-**Agent Warden** 就是所有本地 AI 编程工具的**“任务管理器 + 安全防火墙”**——无需注册账号、无需配置数据库、数据 100% 留在本机，启动后 **第 1 秒** 自动扫出你电脑上已有的全部 AI 会话账单、缓存省钱金额与潜在高危操作。
+Agent Warden 读取这些工具本来就写在本机硬盘上的会话日志，告诉你每个会话大概花了多少、碰了哪些东西；还可以作为 `PreToolUse` 钩子挡在每一次工具调用前面。不用注册账号，不连任何云服务，只监听 `127.0.0.1`。
 
----
+## 功能
 
-## ✨ 核心亮点
+- **零配置历史扫描**：读取 `~/.codex`、`~/.claude`、`~/.gemini/antigravity`，展示估算花费、缓存节省、项目排行与近 14 天趋势。Codex 分叉会话会跨文件去重，共享历史只算一次。
+- **死循环熔断**：同一工具连续 N 次（默认 3 次）提交完全相同的参数时触发。
+- **敏感凭证防护**：识别对 `.env*`、SSH 私钥、`auth.json`、`.npmrc`、`*.pem` 的访问；API 密钥、数据库连接串、私钥块在展示前自动打码。
+- **高危命令拦截**：`rm -rf`、`git reset --hard`、`git push --force`、`DROP/TRUNCATE`、`chmod -R 777`、`mkfs`/`dd`。只检查终端执行类工具，代码文件里“提到”这些命令不会误报。
+- **弹窗审批**：带 15 秒倒计时，超时自动拦截；也可以设为直接拦截。
+- **晒图战报卡**：默认隐藏真实项目目录名。
+- 中英文界面一键切换。
 
-1. **零配置多工具账单透视**：自动解析本机 `~/.codex`、`~/.claude` 与 `~/.gemini/antigravity` 历史日志，按项目排行展示“吃额度大户”与上下文缓存帮省下的美金。
-2. **防死循环自动拉闸**：监测到同一工具与参数连续重复调用（默认 3 次）立即触发熔断，防止后台空转烧钱。
-3. **敏感凭证脱敏与高危命令拦截**：自动识别读取 `.env`、`id_rsa`、`auth.json` 及 `rm -rf`、`git push --force`、`DROP TABLE` 等高危指令，支持**弹窗挂起人工审批**或**直接自动掐断**，且所有密钥在本机自动打码脱敏。
-4. **顶部菜单栏常驻 + 一键演练台**：支持原生桌面端与 Mac 顶部菜单栏实时费用显示；内置“一键演练拦截”按钮，下载后无需配置即可秒级体验实时弹窗拦截。
-5. **一键生成晒图战报卡**：内置高清暗黑风 Canvas 战报生成器，一键复制或下载 PNG 分享到社交平台。
+> [!NOTE]
+> 金额是**估算值**，不是账单。内置单价只是粗略默认值，可以在 `~/.agent-warden/pricing.json` 按模型覆盖：
+>
+> ```json
+> { "rules": [ { "match": "gpt-6", "inputPerMillion": 2, "cachedInputPerMillion": 0.5, "outputPerMillion": 8, "contextWindow": 400000 } ] }
+> ```
+>
+> `match` 是模型名里包含的字符串（不区分大小写），按顺序匹配第一条。
 
----
+## 从源码运行
 
-## 🚀 快速运行
+需要 Node.js 20+ 和 pnpm。
 
 ```bash
+git clone https://github.com/yeyongjian1/agent-warden.git
 cd agent-warden
 pnpm install
 
-# 方式一：启动原生桌面端 + Mac 顶部菜单栏小图标（推荐）
-pnpm run desktop
-
-# 方式二：启动本地网页控制台（自动打开浏览器）
-pnpm start
-
-# 方式三：终端快速查看本机 AI 账单体检摘要
-pnpm run build:server && node dist-server/cli/warden.js status
-
-# 运行自动化测试
-pnpm test
+pnpm run desktop   # 桌面窗口 + 菜单栏/托盘图标
+pnpm start         # 在浏览器打开本地控制台
+node dist-server/cli/warden.js status   # 终端快速摘要（需先构建）
 ```
 
-## 📄 开源协议
+## 桌面安装包
 
-MIT License
+推送 `v*` 标签后，GitHub Actions 会在三个系统上分别打包（macOS `.dmg`、Windows `.exe`、Linux `.AppImage`），并上传到 Release 草稿。目前安装包**未签名**：macOS 首次打开请右键应用选择“打开”。
+
+本地打包：`pnpm run dist`（或 `pnpm run dist:dir` 生成免安装目录）。
+
+## 接入实时拦截
+
+打开“防闯祸防火墙”页，复制对应工具的配置：
+
+| 工具 | 配置文件 | 额外步骤 |
+| :--- | :--- | :--- |
+| Claude Code | `~/.claude/settings.json` | 无 |
+| OpenAI Codex | `~/.codex/hooks.json` | 在 Codex 中输入 `/hooks` 审核启用 |
+
+两者都使用 `PreToolUse` 钩子格式 `{ "hooks": [ { "type": "command", "command": "...", "timeout": 30 } ] }`，钩子命令需要本机 `PATH` 里有 Node.js 20+。
+
+Agent Warden 没有运行时，钩子会**放行**（失败放行），关掉 Warden 不会卡住你的 AI 工具。
+
+不想配置也能体验：防火墙页的“一键演练”可以模拟死循环、读取 `.env`、`rm -rf` 三种场景。
+
+## 隐私
+
+- 全部在本机运行，服务只绑定 `127.0.0.1`，并拒绝跨站请求。
+- 只读取日志，不修改、不上传。
+- 配置保存在 `~/.agent-warden/`，权限为 `0600`。
+
+## 开发
+
+```bash
+pnpm test        # 构建并运行单元测试
+pnpm run dev     # 后端 + Vite 热更新
+```
+
+## 开源协议
+
+MIT

@@ -22,6 +22,8 @@ export class WardenServer {
   private readonly server: http.Server;
   private readonly uiDistDir: string;
   private readonly apiController: ApiController;
+  // 是否由本实例写入了 runtime.json（退出时据此清理）
+  private recordedRuntime = false;
 
   constructor(
     projectRoot: string,
@@ -55,6 +57,7 @@ export class WardenServer {
    * 启动本地 HTTP 服务并返回实际监听端口（支持端口占用时自动回退空闲端口并持久化共享）
    */
   public async start(port = 4789, allowPortFallback = false, recordRuntime = false): Promise<number> {
+    this.recordedRuntime = recordRuntime;
     try {
       const boundPort = await this.listenOnce(port);
       if (recordRuntime) {
@@ -97,6 +100,10 @@ export class WardenServer {
    * 优雅关闭本地服务（主动断开 SSE 与 Keep-Alive 连接，杜绝退出挂死）
    */
   public stop(): Promise<void> {
+    if (this.recordedRuntime) {
+      RuntimeSecurityHelper.clearRuntimePort();
+      this.recordedRuntime = false;
+    }
     this.apiController.closeAllStreams();
     this.server.closeAllConnections();
     return new Promise((resolve) => {

@@ -92,7 +92,7 @@ export const ShareCardTab: React.FC<ShareCardTabProps> = ({ snapshot, locale }) 
         color: '#34d399',
       },
       {
-        label: locale === 'zh' ? 'API 等价总消耗' : 'API-EQUIVALENT SPEND',
+        label: locale === 'zh' ? '估算 API 等价消耗' : 'EST. API-EQUIVALENT SPEND',
         value: formatUsd(snapshot.totals.estimatedCostUsd),
         sub:
           locale === 'zh'
@@ -154,7 +154,14 @@ export const ShareCardTab: React.FC<ShareCardTabProps> = ({ snapshot, locale }) 
 
     ctx.fillStyle = '#64748b';
     ctx.font = '500 13px -apple-system, BlinkMacSystemFont, monospace';
-    ctx.fillText('github.com/yeyongjian1/agent-warden · 100% On-Device Guardrail for Codex / Claude / Gemini', 56, 426);
+    // 底部只放项目名称与定位，不写个人账号，避免每张分享图都带出作者账号信息
+    ctx.fillText(
+      locale === 'zh'
+        ? 'Agent Warden · 开源本地 AI 护栏（Codex / Claude Code / Gemini）· 金额为估算值'
+        : 'Agent Warden · Open-source local guardrail for Codex / Claude Code / Gemini · Costs are estimates',
+      56,
+      426
+    );
   }, [snapshot, locale, maskProjects]);
 
   const handleDownload = () => {
