@@ -1,0 +1,133 @@
+import { IncomingMessage, ServerResponse } from 'node:http';
+import { FirewallPolicy, HookEvaluateRequest } from '../../shared/types.js';
+import { FirewallService } from '../services/FirewallService.js';
+import { RuntimeSecurityHelper } from '../services/RuntimeSecurityHelper.js';
+import { SessionScannerService } from '../services/SessionScannerService.js';
+
+/**
+ * 轻量 HTTP 接口控制层：只负责请求安全准入、参数接收与响应输出，所有业务逻辑均委托给 Service 层
+ */
+export class ApiController {
+  private readonly scannerService: SessionScannerService;
+  private readonly firewallService: FirewallService;
+  private readonly projectRoot: string;
+  private readonly sseClients = new Set<ServerResponse>();
+
+  constructor(scannerService: SessionScannerService, firewallService: FirewallService, projectRoot: string) {
+    this.scannerService = scannerService;
+    this.firewallService = firewallService;
+    this.projectRoot = projectRoot;
+
+    this.firewallService.subscribe(() => this.broadcastEvent('firewall_updated'));
+  }
+
+  /**
+   * 统一分发 /api/* 路由请求（前置防跨站与请求体大小校验）
+   */
+  public async handle(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
+    const secCheck = RuntimeSecurityHelper.validateRequest(req);
+    if (!secCheck.ok) {
+      this.sendJson(res, secCheck.statusCode || 403, { error: secCheck.error });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/snapshot') {
+      const snapshot = this.scannerService.buildSnapshot(
+        this.firewallService.getPolicy(),
+        this.firewallService.getInterceptEvents(),
+        this.firewallService.buildHookSnippets(this.projectRoot)
+      );
+      this.sendJson(res, 200, snapshot);
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/events') {
+      this.attachSseClient(req, res);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/policy') {
+      const parsed = await RuntimeSecurityHelper.readBoundedJsonBody<Partial<FirewallPolicy>>(req);
+      if (!parsed.ok) {
+        this.sendJson(res, parsed.statusCode || 400, { error: 'Invalid request body' });
+        return;
+      }
+      const updated = this.firewallService.updatePolicy(parsed.data);
+      this.sendJson(res, 200, updated);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/guard/evaluate') {
+      const parsed = await RuntimeSecurityHelper.readBoundedJsonBody<HookEvaluateRequest>(req);
+      if (!parsed.ok) {
+        this.sendJson(res, parsed.statusCode || 400, { error: 'Invalid request body' });
+        return;
+      }
+      const result = await this.firewallService.evaluateToolCall(parsed.data);
+      this.sendJson(res, 200, result);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/guard/resolve') {
+      const parsed = await RuntimeSecurityHelper.readBoundedJsonBody<{
+        eventId: string;
+        action: 'approve' | 'block';
+      }>(req);
+      if (!parsed.ok) {
+        this.sendJson(res, parsed.statusCode || 400, { error: 'Invalid request body' });
+        return;
+      }
+      const resolved = this.firewallService.resolvePendingEvent(parsed.data.eventId, parsed.data.action);
+      this.sendJson(res, resolved ? 200 : 404, resolved || { error: 'Event not found' });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/guard/simulate') {
+      const parsed = await RuntimeSecurityHelper.readBoundedJsonBody<{
+        scenario: 'loop' | 'secret' | 'command';
+      }>(req);
+      if (!parsed.ok) {
+        this.sendJson(res, parsed.statusCode || 400, { error: 'Invalid request body' });
+        return;
+      }
+      void this.firewallService.triggerSimulation(parsed.data.scenario || 'secret');
+      this.sendJson(res, 202, { started: true });
+      return;
+    }
+
+    this.sendJson(res, 404, { error: 'API endpoint not found' });
+  }
+
+  /**
+   * 主动结束所有活跃的 SSE 推送流，确保服务退出时不因长连接挂起
+   */
+  public closeAllStreams(): void {
+    for (const client of this.sseClients) {
+      client.end();
+    }
+    this.sseClients.clear();
+  }
+
+  private attachSseClient(req: IncomingMessage, res: ServerResponse): void {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+    res.write('data: {"type":"connected"}\n\n');
+    this.sseClients.add(res);
+    req.on('close', () => this.sseClients.delete(res));
+  }
+
+  private broadcastEvent(type: string): void {
+    const payload = `data: ${JSON.stringify({ type, ts: Date.now() })}\n\n`;
+    for (const client of this.sseClients) {
+      client.write(payload);
+    }
+  }
+
+  private sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
+    res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(data));
+  }
+}

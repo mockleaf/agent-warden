@@ -1,0 +1,15 @@
+@import "tailwindcss";
+
+/* 桌面端顶部标题栏拖拽区支持，按钮区域恢复可点击 */
+.app-drag-region {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* 等宽数字对齐，让账单与 Token 跳动像精密仪表一样工整 */
+.metric-num {
+  font-variant-numeric: tabular-nums;
+}

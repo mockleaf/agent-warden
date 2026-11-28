@@ -1,0 +1,168 @@
+const { app, BrowserWindow, Tray, Menu, nativeImage, shell } = require('electron');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+let mainWindow = null;
+let tray = null;
+let trayTimer = null;
+let serverInstance = null;
+let activePort = 4789;
+
+/**
+ * 生成 16x16 翡翠绿盾牌位图图标，兼容 Windows / Linux 任务栏托盘与 macOS 顶部菜单栏
+ */
+function buildShieldTrayIcon() {
+  const size = 16;
+  const buf = Buffer.alloc(size * size * 4, 0);
+
+  for (let y = 2; y <= 13; y++) {
+    const halfWidth = y <= 7 ? 5 : Math.max(1, 14 - y);
+    for (let x = 8 - halfWidth; x <= 7 + halfWidth; x++) {
+      const offset = (y * size + x) * 4;
+      // BGRA 像素排列（#10b981 翡翠绿）
+      buf[offset] = 0x81;
+      buf[offset + 1] = 0xb9;
+      buf[offset + 2] = 0x10;
+      buf[offset + 3] = 0xff;
+    }
+  }
+
+  return nativeImage.createFromBitmap(buf, { width: size, height: size });
+}
+
+/**
+ * 启动内嵌本地守护后端（使用 pathToFileURL 兼容 Windows 盘符与 Unix 路径）
+ */
+async function bootEmbeddedServer() {
+  const projectRoot = path.resolve(__dirname, '..');
+  const serverModulePath = path.join(projectRoot, 'dist-server', 'server', 'WardenServer.js');
+  const { WardenServer } = await import(pathToFileURL(serverModulePath).href);
+  serverInstance = new WardenServer(projectRoot);
+  activePort = await serverInstance.start(4789, true, true);
+}
+
+/**
+ * 创建原生桌面窗口（Mac 沉浸式圆角标题栏风格）
+ */
+function createMainWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1280,
+    height: 840,
+    minWidth: 1024,
+    minHeight: 680,
+    title: 'Agent Warden',
+    backgroundColor: '#090d16',
+    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    trafficLightPosition: { x: 16, y: 16 },
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  mainWindow.loadURL(`http://127.0.0.1:${activePort}`);
+
+  // 严格限制仅允许打开 http / https 外部网页链接，拦截未知协议调用
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        shell.openExternal(url);
+      }
+    } catch {
+      // 忽略非法 URL
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+/**
+ * 创建顶部菜单栏 / 系统托盘常驻小图标，实时展示累计等价花费与守护状态
+ */
+function createMenuBarTray() {
+  tray = new Tray(buildShieldTrayIcon());
+  if (process.platform === 'darwin') {
+    tray.setTitle(' Warden');
+  }
+  tray.setToolTip('Agent Warden — 本地 AI 账单雷达与安全防火墙');
+
+  const refreshTrayStats = async () => {
+    try {
+      const res = await fetch(`http://127.0.0.1:${activePort}/api/snapshot`);
+      if (!res.ok) return;
+      const snap = await res.json();
+      const pendingCount = (snap.interceptEvents || []).filter((e) => e.status === 'pending').length;
+
+      if (process.platform === 'darwin') {
+        const prefix = pendingCount > 0 ? ` ⚠️(${pendingCount})` : '';
+        tray.setTitle(`${prefix} $${snap.totals.estimatedCostUsd.toFixed(2)}`);
+      }
+      tray.setToolTip(
+        `Agent Warden · $${snap.totals.estimatedCostUsd.toFixed(2)} (Saved $${snap.totals.cacheSavedUsd.toFixed(2)})`
+      );
+
+      const contextMenu = Menu.buildFromTemplate([
+        {
+          label: `已扫描 ${snap.totals.sessionCount} 个会话 · 缓存省 $${snap.totals.cacheSavedUsd.toFixed(2)}`,
+          enabled: false,
+        },
+        { type: 'separator' },
+        {
+          label: '打开 Agent Warden 控制台',
+          click: () => {
+            if (!mainWindow) createMainWindow();
+            else {
+              mainWindow.show();
+              mainWindow.focus();
+            }
+          },
+        },
+        { type: 'separator' },
+        { label: '退出 Agent Warden', role: 'quit' },
+      ]);
+      tray.setContextMenu(contextMenu);
+
+      if (pendingCount > 0 && mainWindow) {
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    } catch {
+      // 忽略启动初期瞬时请求错误
+    }
+  };
+
+  void refreshTrayStats();
+  trayTimer = setInterval(refreshTrayStats, 5000);
+}
+
+app.whenReady().then(async () => {
+  await bootEmbeddedServer();
+  createMainWindow();
+  createMenuBarTray();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createMainWindow();
+    }
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});
+
+app.on('before-quit', async () => {
+  if (trayTimer) {
+    clearInterval(trayTimer);
+    trayTimer = null;
+  }
+  if (serverInstance) {
+    await serverInstance.stop();
+  }
+});

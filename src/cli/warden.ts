@@ -1,0 +1,69 @@
+#!/usr/bin/env node
+import { execFile } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WardenServer } from '../server/WardenServer.js';
+import { FirewallService } from '../server/services/FirewallService.js';
+import { SessionScannerService } from '../server/services/SessionScannerService.js';
+import { HookRunner } from './HookRunner.js';
+
+const currentDir = path.dirname(fileURLToPath(import.meta.url));
+const projectRoot = path.resolve(currentDir, '..', '..');
+
+/**
+ * 跨平台安全打开本地浏览器（采用 execFile 参数数组避免命令拼接风险，支持 macOS / Windows / Linux）
+ */
+function openBrowserCrossPlatform(url: string): void {
+  if (process.platform === 'darwin') {
+    execFile('open', [url]);
+  } else if (process.platform === 'win32') {
+    execFile('cmd', ['/c', 'start', '', url]);
+  } else {
+    execFile('xdg-open', [url]);
+  }
+}
+
+/**
+ * Warden 命令行入口：支持 `serve`（启动可视化雷达）、`hook`（工具执行前拦截）、`status`（终端速览）
+ */
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const subcommand = args[0] || 'serve';
+  const explicitPort = process.env.WARDEN_PORT ? Number(process.env.WARDEN_PORT) : undefined;
+
+  if (subcommand === 'hook') {
+    const code = await HookRunner.runFromStdin(explicitPort);
+    process.exit(code);
+  }
+
+  if (subcommand === 'status') {
+    const scanner = new SessionScannerService();
+    const firewall = new FirewallService();
+    const snap = scanner.buildSnapshot(
+      firewall.getPolicy(),
+      firewall.getInterceptEvents(),
+      firewall.buildHookSnippets(projectRoot)
+    );
+    console.log(`\n🛡️  Agent Warden — 本地 AI 安全与账单速览`);
+    console.log(`────────────────────────────────────────────`);
+    console.log(`已扫描本地会话 : ${snap.totals.sessionCount} 个 (${snap.totals.activeSessionCount} 个近期活跃)`);
+    console.log(`等价累计消耗   : $${snap.totals.estimatedCostUsd.toFixed(2)} USD`);
+    console.log(`缓存命中省下   : $${snap.totals.cacheSavedUsd.toFixed(2)} USD`);
+    console.log(
+      `发现风险项     : 死循环 ${snap.totals.loopCount} 次 | 敏感凭证 ${snap.totals.secretAccessCount} 次 | 高危命令 ${snap.totals.dangerousCommandCount} 次\n`
+    );
+    return;
+  }
+
+  const server = new WardenServer(projectRoot);
+  const preferredPort = explicitPort ?? 4789;
+  const actualPort = await server.start(preferredPort, true, true);
+  const url = `http://127.0.0.1:${actualPort}`;
+  console.log(`🛡️  Agent Warden 已启动: ${url}`);
+
+  if (!args.includes('--no-open')) {
+    openBrowserCrossPlatform(url);
+  }
+}
+
+void main();
