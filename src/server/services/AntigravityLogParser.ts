@@ -130,11 +130,7 @@ export class AntigravityLogParser {
               }
             }
 
-            toolCalls.push({
-              toolName,
-              rawInput: JSON.stringify(argObj || ''),
-              timestamp: ts || new Date().toISOString(),
-            });
+            toolCalls.push(RiskDetector.toSample(toolName, JSON.stringify(argObj || ''), ts || new Date().toISOString()));
           }
         }
       }

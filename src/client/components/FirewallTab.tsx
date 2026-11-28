@@ -99,6 +99,7 @@ export const FirewallTab: React.FC<FirewallTabProps> = ({
                   onChange={(e) => void onUpdatePolicy({ sessionBudgetUsd: Number(e.target.value) })}
                   className="mt-2.5 h-1.5 w-full cursor-pointer accent-emerald-500"
                 />
+                <p className="mt-2 text-[11px] text-slate-500">{t.budgetDesc}</p>
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/5 bg-slate-900/60 p-4">

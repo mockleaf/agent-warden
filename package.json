@@ -31,6 +31,7 @@
     "desktop": "pnpm run build && electron .",
     "dist": "pnpm run build && electron-builder",
     "dist:dir": "pnpm run build && electron-builder --dir",
+    "prepublishOnly": "pnpm run build",
     "test": "pnpm run build:server && node --test dist-server/tests/warden.test.js"
   },
   "keywords": [
@@ -50,7 +51,7 @@
     "@types/react-dom": "^19.0.4",
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^9.1.2",
-    "electron": "^34.2.0",
+    "electron": "^45.5.0",
     "electron-builder": "^26.18.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
@@ -63,7 +64,6 @@
   "build": {
     "appId": "dev.agentwarden.desktop",
     "productName": "Agent Warden",
-    "electronDist": "node_modules/electron/dist",
     "files": [
       "dist-ui/**",
       "dist-server/**",
@@ -79,7 +79,13 @@
     },
     "mac": {
       "target": [
-        "dmg"
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
       ],
       "category": "public.app-category.developer-tools"
     },

@@ -19,6 +19,8 @@ export class ApiController {
     this.projectRoot = projectRoot;
 
     this.firewallService.subscribe(() => this.broadcastEvent('firewall_updated'));
+    // 有控制台页面连着实时推送，才算有人能点“放行/掐断”
+    this.firewallService.setApproverProbe(() => this.sseClients.size > 0);
   }
 
   /**
@@ -78,7 +80,14 @@ export class ApiController {
         return;
       }
       const resolved = this.firewallService.resolvePendingEvent(parsed.data.eventId, parsed.data.action);
-      this.sendJson(res, resolved ? 200 : 404, resolved || { error: 'Event not found' });
+      if (!resolved.event) {
+        this.sendJson(res, 404, { error: 'Event not found' });
+      } else if (!resolved.ok) {
+        // 事件已超时或已被处理，返回当前真实状态
+        this.sendJson(res, 409, { error: 'Event already resolved', event: resolved.event });
+      } else {
+        this.sendJson(res, 200, resolved.event);
+      }
       return;
     }
 

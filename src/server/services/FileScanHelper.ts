@@ -52,9 +52,10 @@ export class FileScanHelper {
   }
 
   /**
-   * 安全且受内存上限保护地读取 JSONL 文件，同时返回是否发生了行数或体积截断
+   * 安全且受内存上限保护地读取 JSONL 文件，同时返回是否发生了行数或体积截断。
+   * skipLine 用于在解析前跳过用不到的大行（如工具输出），减少常驻内存与解析耗时。
    */
-  public static readJsonLinesWithMeta(filePath: string, maxLines = 15_000): JsonLinesReadResult {
+  public static readJsonLinesWithMeta(filePath: string, maxLines = 15_000, skipLine?: RegExp): JsonLinesReadResult {
     try {
       const stat = fs.statSync(filePath);
       if (stat.size === 0) {
@@ -65,16 +66,16 @@ export class FileScanHelper {
         const content = fs.readFileSync(filePath, 'utf8');
         const lines = content.split('\n');
         if (lines.length <= maxLines) {
-          return { rows: FileScanHelper.parseLinesArray(lines), truncated: false };
+          return { rows: FileScanHelper.parseLinesArray(lines, skipLine), truncated: false };
         }
         const headCount = Math.min(300, Math.floor(maxLines * 0.2));
         const tailCount = maxLines - headCount;
         const combined = [...lines.slice(0, headCount), ...lines.slice(lines.length - tailCount)];
-        return { rows: FileScanHelper.parseLinesArray(combined), truncated: true };
+        return { rows: FileScanHelper.parseLinesArray(combined, skipLine), truncated: true };
       }
 
       return {
-        rows: FileScanHelper.readOversizedFileSlices(filePath, stat.size, maxLines),
+        rows: FileScanHelper.readOversizedFileSlices(filePath, stat.size, maxLines, skipLine),
         truncated: true,
       };
     } catch {
@@ -92,7 +93,8 @@ export class FileScanHelper {
   private static readOversizedFileSlices(
     filePath: string,
     fileSize: number,
-    maxLines: number
+    maxLines: number,
+    skipLine?: RegExp
   ): Record<string, unknown>[] {
     const fd = fs.openSync(filePath, 'r');
     try {
@@ -113,17 +115,17 @@ export class FileScanHelper {
       tailLines.shift();
 
       const combined = [...headLines.slice(0, 300), ...tailLines.slice(-Math.max(1, maxLines - 300))];
-      return FileScanHelper.parseLinesArray(combined);
+      return FileScanHelper.parseLinesArray(combined, skipLine);
     } finally {
       fs.closeSync(fd);
     }
   }
 
-  private static parseLinesArray(lines: string[]): Record<string, unknown>[] {
+  private static parseLinesArray(lines: string[], skipLine?: RegExp): Record<string, unknown>[] {
     const parsed: Record<string, unknown>[] = [];
     for (let i = 0; i < lines.length; i++) {
       const trimmed = lines[i].trim();
-      if (!trimmed) continue;
+      if (!trimmed || (skipLine && skipLine.test(trimmed))) continue;
       try {
         const obj = JSON.parse(trimmed);
         if (obj && typeof obj === 'object') {

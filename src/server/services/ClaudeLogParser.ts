@@ -24,7 +24,9 @@ export class ClaudeLogParser {
   }
 
   /**
-   * 解析单个 Claude Code 会话文件
+   * 解析单个 Claude Code 会话文件。
+   * Claude Code 输出一条回复时会把同一条消息按内容块拆成多行写入，每行都带着同一份用量，
+   * 因此用量按 message.id + requestId 去重，工具调用按 tool_use.id 去重。
    */
   public parseSessionFile(filePath: string, loopThreshold: number): SessionSummary | null {
     const rows = FileScanHelper.readJsonLines(filePath);
@@ -44,6 +46,8 @@ export class ClaudeLogParser {
     let outputTokens = 0;
     let peakContextTokens = 0;
 
+    const seenUsageKeys = new Set<string>();
+    const seenToolUseIds = new Set<string>();
     const toolCalls: ToolCallSample[] = [];
 
     for (const row of rows) {
@@ -64,9 +68,16 @@ export class ClaudeLogParser {
       }
 
       if (message.role === 'user') {
-        turnCount += 1;
-        if (!firstPrompt && typeof message.content === 'string') {
-          firstPrompt = message.content;
+        // 只把用户真正输入的文字算作一轮对话，工具返回结果（tool_result）不算
+        const content = message.content;
+        const isTypedPrompt =
+          typeof content === 'string' ||
+          (Array.isArray(content) && (content as Array<Record<string, unknown>>).some((b) => b.type === 'text'));
+        if (isTypedPrompt) {
+          turnCount += 1;
+        }
+        if (!firstPrompt && typeof content === 'string') {
+          firstPrompt = content;
         }
       }
 
@@ -79,30 +90,38 @@ export class ClaudeLogParser {
         unknown
       > | null;
       if (usage) {
-        const inp = Number(usage.input_tokens || 0);
-        const cacheRead = Number(usage.cache_read_input_tokens || 0);
-        const cacheCreate = Number(usage.cache_creation_input_tokens || 0);
-        const out = Number(usage.output_tokens || 0);
+        const messageId = typeof message.id === 'string' ? message.id : '';
+        const requestId = typeof row.requestId === 'string' ? row.requestId : '';
+        const usageKey = messageId ? `${messageId}:${requestId}` : '';
 
-        uncachedInput += inp + cacheCreate;
-        cachedInput += cacheRead;
-        outputTokens += out;
+        if (!usageKey || !seenUsageKeys.has(usageKey)) {
+          if (usageKey) seenUsageKeys.add(usageKey);
+          const inp = Number(usage.input_tokens || 0);
+          const cacheRead = Number(usage.cache_read_input_tokens || 0);
+          const cacheCreate = Number(usage.cache_creation_input_tokens || 0);
+          const out = Number(usage.output_tokens || 0);
 
-        const stepContext = inp + cacheRead + cacheCreate;
-        if (stepContext > peakContextTokens) {
-          peakContextTokens = stepContext;
+          uncachedInput += inp + cacheCreate;
+          cachedInput += cacheRead;
+          outputTokens += out;
+          peakContextTokens = Math.max(peakContextTokens, inp + cacheRead + cacheCreate);
         }
       }
 
       if (Array.isArray(message.content)) {
         for (const block of message.content as Array<Record<string, unknown>>) {
-          if (block.type === 'tool_use') {
-            toolCalls.push({
-              toolName: typeof block.name === 'string' ? block.name : 'claude_tool',
-              rawInput: JSON.stringify(block.input || {}),
-              timestamp: ts || new Date().toISOString(),
-            });
-          }
+          if (block.type !== 'tool_use') continue;
+          const toolUseId = typeof block.id === 'string' ? block.id : '';
+          if (toolUseId && seenToolUseIds.has(toolUseId)) continue;
+          if (toolUseId) seenToolUseIds.add(toolUseId);
+          toolCalls.push(
+            RiskDetector.toSample(
+              typeof block.name === 'string' ? block.name : 'claude_tool',
+              JSON.stringify(block.input || {}),
+              ts || new Date().toISOString(),
+              toolUseId || undefined
+            )
+          );
         }
       }
     }

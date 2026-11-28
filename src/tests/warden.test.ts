@@ -6,6 +6,7 @@ import test from 'node:test';
 import { HookRunner } from '../cli/HookRunner.js';
 import { WardenServer } from '../server/WardenServer.js';
 import { AntigravityLogParser } from '../server/services/AntigravityLogParser.js';
+import { ClaudeLogParser } from '../server/services/ClaudeLogParser.js';
 import { CodexLogParser } from '../server/services/CodexLogParser.js';
 import { CodexSessionAssembler } from '../server/services/CodexSessionAssembler.js';
 import { FileScanHelper } from '../server/services/FileScanHelper.js';
@@ -364,5 +365,150 @@ test('runtime.json 记录的进程已退出时回退默认端口，且只清理�
   RuntimeSecurityHelper.clearRuntimePort(tmpDir);
   assert.ok(!fs.existsSync(runtimePath), '本进程写入的记录应在退出时清理');
 
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('死循环检测基于完整参数：同一文件不同内容的编辑不算重复，轮询工具不参与', async () => {
+  const edits = [1, 2, 3].map((i) => ({
+    toolName: 'edit_file',
+    rawInput: JSON.stringify({ Path: '/app/a.ts', Content: `v${i}` }),
+    timestamp: '2026-11-28T10:00:00Z',
+  }));
+  assert.equal(RiskDetector.analyzeSessionToolCalls('s', 'antigravity', 'p', edits, 3).length, 0);
+
+  const waits = [1, 2, 3].map(() => ({ toolName: 'wait_agent', rawInput: '{"timeout":30}', timestamp: 't' }));
+  assert.equal(RiskDetector.analyzeSessionToolCalls('s', 'codex', 'p', waits, 3).length, 0);
+
+  // 实时拦截同样不应误伤：连续 3 次编辑同一文件、内容各不相同
+  const fw = new FirewallService(fs.mkdtempSync(path.join(os.tmpdir(), 'warden-loop-')));
+  fw.updatePolicy({ interceptMode: 'block' });
+  const allowed: boolean[] = [];
+  for (let i = 1; i <= 3; i++) {
+    const r = await fw.evaluateToolCall({
+      provider: 'claude',
+      sessionId: 's',
+      toolName: 'Edit',
+      rawInput: JSON.stringify({ file_path: '/app/a.ts', old_string: `a${i}`, new_string: `b${i}` }),
+    });
+    allowed.push(r.allowed);
+  }
+  assert.deepEqual(allowed, [true, true, true]);
+});
+
+test('Codex 代码模式与补丁：检查 JS 里调用的命令和补丁头路径，不扫描代码正文或任务描述', () => {
+  const danger = 'const r = await tools.exec_command({cmd: "rm -rf ./build", workdir: "/app"});';
+  assert.equal(RiskDetector.evaluateSingleToolCall('exec', danger)?.category, 'dangerous_command');
+
+  const mention = 'const note = "never commit .env files"; await tools.exec_command({cmd: "ls -la"});';
+  assert.equal(RiskDetector.evaluateSingleToolCall('exec', mention), null);
+
+  const patch = '*** Begin Patch\n*** Update File: config/.env.production\n@@\n-A=1\n+A=2\n*** End Patch';
+  assert.equal(RiskDetector.evaluateSingleToolCall('apply_patch', patch)?.category, 'secret_access');
+
+  const browserTask = JSON.stringify({ task: 'open the docs page about .env setup' });
+  assert.equal(RiskDetector.evaluateSingleToolCall('webview_browser', browserTask), null);
+});
+
+test('审批超时后再点放行不会改写记录；策略接口忽略非法值', async () => {
+  const fw = new FirewallService(fs.mkdtempSync(path.join(os.tmpdir(), 'warden-late-')));
+  fw.updatePolicy({ interceptMode: 'ask' });
+  const res = await fw.evaluateToolCall(
+    { provider: 'claude', sessionId: 's', toolName: 'Bash', rawInput: 'rm -rf /tmp/x' },
+    30
+  );
+  assert.equal(res.allowed, false);
+  const ev = fw.getInterceptEvents()[0];
+  assert.equal(fw.resolvePendingEvent(ev.id, 'approve').ok, false);
+  assert.equal(fw.getInterceptEvents()[0].status, 'blocked', '超时已拦截的记录不能被改成已放行');
+
+  const badPatch = { loopThreshold: 'abc', interceptMode: 'whatever', sessionBudgetUsd: 'x', enableLoopBreaker: 'no' };
+  const p = fw.updatePolicy(badPatch as unknown as Parameters<typeof fw.updatePolicy>[0]);
+  assert.equal(p.loopThreshold, 3);
+  assert.equal(p.interceptMode, 'ask');
+  assert.equal(p.sessionBudgetUsd, 15);
+  assert.equal(p.enableLoopBreaker, true);
+});
+
+test('弹窗审批模式下没有控制台在线时立即拦截，不会无声挂起', async () => {
+  const fw = new FirewallService(fs.mkdtempSync(path.join(os.tmpdir(), 'warden-unattended-')));
+  fw.updatePolicy({ interceptMode: 'ask' });
+  const srv = new WardenServer(process.cwd(), undefined, fw);
+  const port = await srv.start(0);
+  try {
+    const startMs = Date.now();
+    const r = await fetch(`http://127.0.0.1:${port}/api/guard/evaluate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: 'claude', sessionId: 'u', toolName: 'Bash', rawInput: 'rm -rf /tmp/x' }),
+    });
+    const decision = (await r.json()) as { allowed: boolean; reason: string };
+    assert.equal(decision.allowed, false);
+    assert.ok(Date.now() - startMs < 2000, '无人值守时不应等待 15 秒');
+    assert.ok(decision.reason.includes('控制台未打开'));
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('ClaudeLogParser 按消息 ID 去重：同一条回复拆成多行写入时只计一次用量', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-claude-'));
+  const projDir = path.join(tmpDir, 'projects', 'demo');
+  fs.mkdirSync(projDir, { recursive: true });
+  const file = path.join(projDir, 'c1.jsonl');
+  const usage = { input_tokens: 100, cache_read_input_tokens: 1000, cache_creation_input_tokens: 0, output_tokens: 50 };
+  const assistantLine = (block: Record<string, unknown>) =>
+    JSON.stringify({
+      sessionId: 'c1',
+      cwd: '/Users/demo/app',
+      timestamp: '2026-11-28T10:00:01Z',
+      requestId: 'req_1',
+      message: { id: 'msg_1', role: 'assistant', model: 'claude-sonnet-4', usage, content: [block] },
+    });
+  fs.writeFileSync(
+    file,
+    [
+      JSON.stringify({ sessionId: 'c1', timestamp: '2026-11-28T10:00:00Z', message: { role: 'user', content: '帮我看看' } }),
+      assistantLine({ type: 'text', text: '好的' }),
+      assistantLine({ type: 'tool_use', id: 'tu_1', name: 'Bash', input: { command: 'ls' } }),
+    ].join('\n')
+  );
+
+  const summary = new ClaudeLogParser(tmpDir).parseSessionFile(file, 3);
+  assert.ok(summary);
+  assert.equal(summary.inputTokens, 1100, '同一消息的用量只计一次');
+  assert.equal(summary.outputTokens, 50);
+  assert.equal(summary.toolCallCount, 1);
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('CodexLogParser 兼容只有 token_count 事件的旧版日志', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-codex-legacy-'));
+  const file = path.join(tmpDir, 'rollout-2026-01-01T10-00-00-legacy1.jsonl');
+  const tokenCount = (input: number, output: number) =>
+    JSON.stringify({
+      timestamp: '2026-01-01T10:00:05Z',
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: input, cached_input_tokens: 0, output_tokens: output },
+          last_token_usage: { input_tokens: 800, cached_input_tokens: 0, output_tokens: 10 },
+        },
+      },
+    });
+  fs.writeFileSync(
+    file,
+    [
+      JSON.stringify({ timestamp: '2026-01-01T10:00:00Z', type: 'session_meta', payload: { id: 'legacy1', cwd: '/w/app' } }),
+      tokenCount(1000, 100),
+      tokenCount(5000, 300),
+    ].join('\n')
+  );
+  const parser = new CodexLogParser(tmpDir);
+  const raw = parser.parseSessionFile(file, new Map());
+  assert.ok(raw);
+  const [summary] = CodexSessionAssembler.assemble([raw], 3);
+  assert.equal(summary.inputTokens, 5000, '取累计用量的最大值');
+  assert.equal(summary.outputTokens, 300);
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

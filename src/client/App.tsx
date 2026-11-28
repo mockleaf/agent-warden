@@ -162,7 +162,11 @@ export const App: React.FC = () => {
               />
             )}
             {activeTab === 'sessions' && (
-              <SessionsTab sessions={snapshot.recentSessions} locale={locale} />
+              <SessionsTab
+                sessions={snapshot.recentSessions}
+                locale={locale}
+                budgetUsd={snapshot.policy.sessionBudgetUsd}
+              />
             )}
             {activeTab === 'share' && <ShareCardTab snapshot={snapshot} locale={locale} />}
           </>

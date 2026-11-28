@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { FileScanHelper } from './FileScanHelper.js';
-import { ToolCallSample } from './RiskDetector.js';
+import { RiskDetector, ToolCallSample } from './RiskDetector.js';
 
 /**
  * 单次模型响应的 token 用量记录（dedupKey 用于跨文件全局去重）
@@ -43,6 +43,9 @@ export interface CodexRawSession {
  * OpenAI Codex 本地会话日志解析器（读取 ~/.codex/sessions 目录下的全部 .jsonl 文件）
  */
 export class CodexLogParser {
+  // 工具输出、推理内容、环境快照等行体积大且用不到，解析前直接跳过
+  private static readonly SKIP_LINE_RE =
+    /"type":\s*"(?:function_call_output|custom_tool_call_output|reasoning|world_state|additional_tools)"/;
   private readonly codexHome: string;
 
   constructor(codexHome = path.join(os.homedir(), '.codex')) {
@@ -68,17 +71,20 @@ export class CodexLogParser {
   }
 
   /**
-   * 列出所有待扫描的 Codex 会话文件
+   * 列出所有待扫描的 Codex 会话文件（含 archived_sessions 归档目录，保证历史账单完整）
    */
   public listSessionFiles(): string[] {
-    return FileScanHelper.collectFilesBySuffix(path.join(this.codexHome, 'sessions'), '.jsonl');
+    return [
+      ...FileScanHelper.collectFilesBySuffix(path.join(this.codexHome, 'sessions'), '.jsonl'),
+      ...FileScanHelper.collectFilesBySuffix(path.join(this.codexHome, 'archived_sessions'), '.jsonl'),
+    ];
   }
 
   /**
    * 解析单个 Codex JSONL 文件，只提取原始用量与工具调用，不在此处计费
    */
   public parseSessionFile(filePath: string, titleMap: Map<string, string>): CodexRawSession | null {
-    const { rows, truncated } = FileScanHelper.readJsonLinesWithMeta(filePath);
+    const { rows, truncated } = FileScanHelper.readJsonLinesWithMeta(filePath, 15_000, CodexLogParser.SKIP_LINE_RE);
     if (rows.length === 0) {
       return null;
     }
@@ -98,6 +104,8 @@ export class CodexLogParser {
     const usages: CodexUsageRecord[] = [];
     const seenInFile = new Set<string>();
     const threadMax = { input: 0, cached: 0, output: 0, reasoning: 0 };
+    // 旧版日志没有 token_usage_record，只有 event_msg/token_count 里的累计用量
+    const legacyTotalMax = { input: 0, cached: 0, output: 0, reasoning: 0 };
     const toolCalls: ToolCallSample[] = [];
 
     for (const row of rows) {
@@ -163,6 +171,23 @@ export class CodexLogParser {
           threadMax.output = Math.max(threadMax.output, Number(threadUsage.output_tokens || 0));
           threadMax.reasoning = Math.max(threadMax.reasoning, Number(threadUsage.reasoning_output_tokens || 0));
         }
+      } else if (type === 'event_msg' && payload.type === 'token_count') {
+        const info = (payload.info && typeof payload.info === 'object' ? payload.info : null) as Record<string, unknown> | null;
+        const total = (info && info.total_token_usage && typeof info.total_token_usage === 'object'
+          ? info.total_token_usage
+          : null) as Record<string, unknown> | null;
+        if (total) {
+          legacyTotalMax.input = Math.max(legacyTotalMax.input, Number(total.input_tokens || 0));
+          legacyTotalMax.cached = Math.max(legacyTotalMax.cached, Number(total.cached_input_tokens || 0));
+          legacyTotalMax.output = Math.max(legacyTotalMax.output, Number(total.output_tokens || 0));
+          legacyTotalMax.reasoning = Math.max(legacyTotalMax.reasoning, Number(total.reasoning_output_tokens || 0));
+        }
+        const last = (info && info.last_token_usage && typeof info.last_token_usage === 'object'
+          ? info.last_token_usage
+          : null) as Record<string, unknown> | null;
+        if (last) {
+          peakContextTokens = Math.max(peakContextTokens, Number(last.input_tokens || 0));
+        }
       } else if (type === 'response_item') {
         const itemType = payload.type;
         if (itemType === 'message' && payload.role === 'user' && !firstUserPrompt && Array.isArray(payload.content)) {
@@ -198,12 +223,14 @@ export class CodexLogParser {
               : typeof payload.arguments === 'string'
                 ? payload.arguments
                 : JSON.stringify(payload.action || payload.input || '');
-          toolCalls.push({
-            toolName,
-            rawInput: rawArgs,
-            timestamp: ts || new Date().toISOString(),
-            callId: typeof payload.call_id === 'string' ? payload.call_id : undefined,
-          });
+          toolCalls.push(
+            RiskDetector.toSample(
+              toolName,
+              rawArgs,
+              ts || new Date().toISOString(),
+              typeof payload.call_id === 'string' ? payload.call_id : undefined
+            )
+          );
         }
       }
     }
@@ -213,6 +240,11 @@ export class CodexLogParser {
       mtimeMs = fs.statSync(filePath).mtimeMs;
     } catch {
       // 忽略读取文件状态异常
+    }
+
+    // 旧版日志：没有逐条用量记录时，用 token_count 的累计最大值作为整份文件的用量
+    if (usages.length === 0 && legacyTotalMax.input + legacyTotalMax.output > 0) {
+      usages.push({ dedupKey: `${fileStem}|legacy_token_count`, ...legacyTotalMax });
     }
 
     // 仅当超大文件真正发生截断时，用累计值与文件内已读记录之差补齐缺失部分

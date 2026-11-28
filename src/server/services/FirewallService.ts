@@ -30,6 +30,40 @@ export class FirewallService {
   private readonly pendingMap = new Map<string, PendingDecision>();
   private readonly sessionStreaks = new Map<string, { fingerprint: string; count: number }>();
   private readonly listeners = new Set<() => void>();
+  // 判断当前是否有控制台在线可以人工审批；未注册时默认认为有人（单独使用业务类时保持弹窗审批行为）
+  private approverProbe: () => boolean = () => true;
+
+  /**
+   * 注册“是否有人在线审批”的探测函数（由接口层根据实时推送连接数提供）
+   */
+  public setApproverProbe(probe: () => boolean): void {
+    this.approverProbe = probe;
+  }
+
+  /**
+   * 校验并合并策略字段：只接受已知字段与合法取值，非法值保持原值
+   */
+  private static sanitizePolicy(base: FirewallPolicy, patch: Record<string, unknown>): FirewallPolicy {
+    const next: FirewallPolicy = { ...base };
+    const boolKeys = ['enableLoopBreaker', 'blockSecretExfiltration', 'blockDangerousCommands'] as const;
+    for (const key of boolKeys) {
+      if (typeof patch[key] === 'boolean') {
+        next[key] = patch[key] as boolean;
+      }
+    }
+    const threshold = patch.loopThreshold;
+    if (typeof threshold === 'number' && Number.isInteger(threshold) && threshold >= 2 && threshold <= 10) {
+      next.loopThreshold = threshold;
+    }
+    const budget = patch.sessionBudgetUsd;
+    if (typeof budget === 'number' && Number.isFinite(budget) && budget >= 1 && budget <= 10_000) {
+      next.sessionBudgetUsd = budget;
+    }
+    if (patch.interceptMode === 'ask' || patch.interceptMode === 'block') {
+      next.interceptMode = patch.interceptMode;
+    }
+    return next;
+  }
 
   constructor(configDir = path.join(os.homedir(), '.agent-warden')) {
     this.configDir = configDir;
@@ -64,11 +98,7 @@ export class FirewallService {
    * 更新并持久化防火墙策略
    */
   public updatePolicy(patch: Partial<FirewallPolicy>): FirewallPolicy {
-    this.policy = {
-      ...this.policy,
-      ...patch,
-      loopThreshold: Math.max(2, Math.min(10, Number(patch.loopThreshold ?? this.policy.loopThreshold))),
-    };
+    this.policy = FirewallService.sanitizePolicy(this.policy, (patch || {}) as Record<string, unknown>);
     try {
       fs.mkdirSync(this.configDir, { recursive: true, mode: 0o700 });
       fs.writeFileSync(this.policyFile, JSON.stringify(this.policy, null, 2), {
@@ -140,16 +170,14 @@ export class FirewallService {
       savedUsd: number;
     } | null = null;
 
-    const extracted = RiskDetector.extractInspectableTarget(toolName, rawInput);
-    const cleanTarget = extracted.targetText || rawInput;
+    const fingerprint = RiskDetector.buildLoopFingerprint(toolName, rawInput);
+    const cleanTarget = RiskDetector.describeTarget(toolName, rawInput);
 
-    // 1. 检测连续死循环重复调用
-    if (this.policy.enableLoopBreaker && !extracted.isNonToolChat) {
-      const normalized = cleanTarget.replace(/\s+/g, ' ').trim().slice(0, 240);
-      const fingerprint = `${toolName}::${normalized}`;
+    // 1. 检测连续死循环重复调用（指纹基于完整参数：编辑同一文件但内容不同不算重复）
+    if (this.policy.enableLoopBreaker && fingerprint) {
       const prev = this.sessionStreaks.get(sessionId);
 
-      if (normalized && prev && prev.fingerprint === fingerprint) {
+      if (prev && prev.fingerprint === fingerprint) {
         prev.count += 1;
         if (prev.count >= this.policy.loopThreshold) {
           matchedRisk = {
@@ -202,6 +230,10 @@ export class FirewallService {
       return { allowed: true, reason: 'ok' };
     }
 
+    // 弹窗审批模式下若当前没有任何控制台在线（无人能点按钮），直接拦截，避免操作被无声挂起 15 秒
+    const unattended = this.policy.interceptMode === 'ask' && !this.approverProbe();
+    const autoBlock = this.policy.interceptMode === 'block' || unattended;
+
     const event: InterceptEvent = {
       id: crypto.randomUUID(),
       timestamp: new Date().toISOString(),
@@ -210,10 +242,10 @@ export class FirewallService {
       toolName,
       category: matchedRisk.category,
       severity: matchedRisk.severity,
-      reason: matchedRisk.reason,
-      reasonEn: matchedRisk.reasonEn,
+      reason: unattended ? `${matchedRisk.reason}（控制台未打开，已自动拦截）` : matchedRisk.reason,
+      reasonEn: unattended ? `${matchedRisk.reasonEn} (no console open, auto-blocked)` : matchedRisk.reasonEn,
       redactedPayload: RiskDetector.redactSecrets(matchedRisk.displayTarget),
-      status: this.policy.interceptMode === 'ask' ? 'pending' : 'blocked',
+      status: autoBlock ? 'blocked' : 'pending',
       estimatedSavedUsd: matchedRisk.savedUsd,
     };
 
@@ -223,8 +255,8 @@ export class FirewallService {
     }
     this.notify();
 
-    // 直接拦截模式：立即拒绝
-    if (this.policy.interceptMode === 'block') {
+    // 直接拦截模式或无人值守：立即拒绝
+    if (autoBlock) {
       return {
         allowed: false,
         reason: `[Agent Warden Blocked] ${event.reason}`,
@@ -252,12 +284,19 @@ export class FirewallService {
   }
 
   /**
-   * 人工处理挂起中的拦截请求（放行或掐断）
+   * 人工处理挂起中的拦截请求（放行或掐断）。只有仍在等待审批的事件才能被处理，
+   * 已超时拦截的事件再点放行不会改写记录，保证审计记录与实际结果一致。
    */
-  public resolvePendingEvent(eventId: string, action: 'approve' | 'block'): InterceptEvent | null {
+  public resolvePendingEvent(
+    eventId: string,
+    action: 'approve' | 'block'
+  ): { ok: boolean; event: InterceptEvent | null } {
     const target = this.events.find((e) => e.id === eventId);
     if (!target) {
-      return null;
+      return { ok: false, event: null };
+    }
+    if (target.status !== 'pending') {
+      return { ok: false, event: target };
     }
 
     target.status = action === 'approve' ? 'approved' : 'blocked';
@@ -268,7 +307,7 @@ export class FirewallService {
       pending.resolve(action === 'approve');
     }
     this.notify();
-    return target;
+    return { ok: true, event: target };
   }
 
   /**
@@ -323,8 +362,8 @@ export class FirewallService {
 
     try {
       if (fs.existsSync(this.policyFile)) {
-        const raw = JSON.parse(fs.readFileSync(this.policyFile, 'utf8')) as Partial<FirewallPolicy>;
-        return { ...defaults, ...raw };
+        const raw = JSON.parse(fs.readFileSync(this.policyFile, 'utf8')) as Record<string, unknown>;
+        return FirewallService.sanitizePolicy(defaults, raw && typeof raw === 'object' ? raw : {});
       }
     } catch {
       // 配置文件损坏时使用安全默认策略

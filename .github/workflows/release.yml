@@ -24,6 +24,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
+      # 测试只构建了后端，打包前必须完整构建一次（含前端界面），否则安装包会是空白页
+      - run: pnpm run build
       - run: pnpm exec electron-builder --publish always
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

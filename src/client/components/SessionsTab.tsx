@@ -13,14 +13,16 @@ import {
 interface SessionsTabProps {
   sessions: SessionSummary[];
   locale: Locale;
+  /** 单次会话预算线（美元），估算花费超过它的会话会被标红 */
+  budgetUsd: number;
 }
 
 const PAGE_SIZE = 20;
 
 /**
- * 会话行车记录仪列表：支持搜索筛选、分页、同类风险徽章合并计数 (×N) 与双语单位
+ * 会话行车记录仪列表：支持搜索筛选、分页、同类风险徽章合并计数 (×N)、超预算标红与双语单位
  */
-export const SessionsTab: React.FC<SessionsTabProps> = ({ sessions, locale }) => {
+export const SessionsTab: React.FC<SessionsTabProps> = ({ sessions, locale, budgetUsd }) => {
   const t = I18N[locale].sessions;
   const [query, setQuery] = useState('');
   const [providerFilter, setProviderFilter] = useState<'all' | AgentProvider>('all');
@@ -48,6 +50,7 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({ sessions, locale }) =>
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
   const pageItems = filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+  const overBudgetCount = filtered.filter((s) => s.estimatedCostUsd > budgetUsd).length;
 
   return (
     <div className="rounded-2xl border border-white/10 bg-[#0f1624] p-6">
@@ -68,6 +71,13 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({ sessions, locale }) =>
             {locale === 'zh'
               ? `共 ${filtered.length} 条会话`
               : `${filtered.length} ${filtered.length === 1 ? 'session' : 'sessions'}`}
+            {overBudgetCount > 0 && (
+              <span className="ml-2 text-rose-300">
+                {locale === 'zh'
+                  ? `· ${overBudgetCount} 条超出 ${formatUsd(budgetUsd)} 预算线`
+                  : `· ${overBudgetCount} over ${formatUsd(budgetUsd)} budget`}
+              </span>
+            )}
           </span>
           <select
             value={providerFilter}
@@ -162,7 +172,16 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({ sessions, locale }) =>
                   </td>
 
                   <td className="metric-num whitespace-nowrap py-3.5 px-3 text-xs">
-                    <div className="font-semibold text-white">{formatUsd(s.estimatedCostUsd)}</div>
+                    <div className="flex items-center gap-1.5">
+                      <span className={s.estimatedCostUsd > budgetUsd ? 'font-semibold text-rose-300' : 'font-semibold text-white'}>
+                        {formatUsd(s.estimatedCostUsd)}
+                      </span>
+                      {s.estimatedCostUsd > budgetUsd && (
+                        <span className="rounded border border-rose-500/40 bg-rose-500/15 px-1 py-px text-[10px] text-rose-300">
+                          {t.overBudget}
+                        </span>
+                      )}
+                    </div>
                     <div className="text-emerald-400">-{formatUsd(s.cacheSavedUsd)}</div>
                   </td>
 
