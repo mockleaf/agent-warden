@@ -164,6 +164,7 @@ export class WardenServer {
       res.writeHead(200, {
         'Content-Type': 'text/plain; charset=utf-8',
         'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': STATIC_CSP,
       });
       res.end(method === 'HEAD' ? undefined : 'Agent Warden API is running. Run `pnpm run build:ui` or open Vite dev server.');
       return;

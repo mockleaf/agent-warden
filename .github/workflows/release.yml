@@ -23,9 +23,9 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm test
-      # 测试只构建了后端，打包前必须完整构建一次（含前端界面），否则安装包会是空白页
+      # 先完整构建前后端产物，再跑全量单元与集成测试，最后打包桌面安装程序上传至 Release 草稿
       - run: pnpm run build
+      - run: node --test dist-server/tests/warden.test.js
       - run: pnpm exec electron-builder --publish always
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
