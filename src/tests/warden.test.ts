@@ -913,6 +913,7 @@ test('命令正则不误伤连字符文件名与 --force-with-lease，且覆盖 
         const child = spawn(process.execPath, [cliScript, 'hook'], {
           env: { ...process.env, WARDEN_PORT: String(port) },
         });
+        child.stdin.on('error', () => {});
         let stderr = '';
         child.stderr.on('data', (chunk: Buffer) => {
           stderr += chunk.toString('utf8');
@@ -1144,6 +1145,7 @@ test('HookInstallerService 支持无损合并、自动备份、卸载还原、�
         );
         const shellExit = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
           const child = spawn('/bin/sh', ['-c', missingCmd]);
+          child.stdin.on('error', () => {});
           let stderr = '';
           child.stderr.on('data', (d: Buffer) => {
             stderr += d.toString('utf8');
