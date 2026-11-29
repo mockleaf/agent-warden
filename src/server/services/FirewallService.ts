@@ -122,6 +122,7 @@ export class FirewallService {
   /**
    * 生成可直接粘贴到 Claude Code 与 Codex 的 PreToolUse 钩子配置片段。
    * - 命令行模式下写入当前 Node 可执行文件的绝对路径（解决 nvm/Homebrew 在 macOS 程序坞环境下找不到 node 的问题）；
+   * - npx / pnpm dlx 临时缓存模式下自动将零依赖 CLI 同步至 ~/.agent-warden/runtime-cli，清缓存后钩子依然长期有效；
    * - 桌面安装包模式下通过 ELECTRON_RUN_AS_NODE=1 复用应用内置运行时，用户电脑没装 Node 也能正常执行拦截；
    * - Linux AppImage 模式下将轻量 CLI 脚本同步至 ~/.agent-warden/runtime-cli 并指向持久 APPIMAGE 路径，避免临时挂载目录重启失效。
    */
@@ -132,10 +133,16 @@ export class FirewallService {
       .replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
 
     const isElectronRuntime = Boolean(process.versions && process.versions.electron);
+    const isEphemeralPkgExec = /[\\/](?:_npx|dlx)[\\/]/i.test(projectRootPath);
     if (isElectronRuntime && process.platform === 'linux' && process.env.APPIMAGE) {
-      const syncedCli = this.syncAppImageCliRuntime(projectRootPath);
+      const syncedCli = this.syncCliRuntime(projectRootPath);
       if (syncedCli) {
         execBin = process.env.APPIMAGE;
+        cliScript = syncedCli;
+      }
+    } else if (!isElectronRuntime && isEphemeralPkgExec) {
+      const syncedCli = this.syncCliRuntime(projectRootPath);
+      if (syncedCli) {
         cliScript = syncedCli;
       }
     }
@@ -201,9 +208,10 @@ export class FirewallService {
   }
 
   /**
-   * Linux AppImage 运行在临时随机挂载点 /tmp/.mount_xxx 下：将零外部依赖的 CLI 同步至稳定用户目录，防止重启后钩子失效
+   * 临时目录运行（Linux AppImage 随机挂载点或 npx / pnpm dlx 临时缓存）下：
+   * 将零外部依赖的 CLI 同步至稳定用户目录 ~/.agent-warden/runtime-cli，防止临时目录清理后钩子失效
    */
-  private syncAppImageCliRuntime(projectRootPath: string): string | null {
+  private syncCliRuntime(projectRootPath: string): string | null {
     try {
       const srcDir = path
         .join(projectRootPath, 'dist-server')

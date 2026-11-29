@@ -73,12 +73,18 @@ function showMainWindow() {
  * 创建原生桌面窗口（Mac 沉浸式圆角标题栏风格）
  */
 function createMainWindow() {
+  const appIconPath = path.join(__dirname, 'icon.png');
+  if (process.platform === 'darwin' && app.dock && fs.existsSync(appIconPath)) {
+    app.dock.setIcon(appIconPath);
+  }
+
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 840,
     minWidth: 1024,
     minHeight: 680,
     title: 'Agent Warden',
+    icon: fs.existsSync(appIconPath) ? appIconPath : undefined,
     backgroundColor: '#090d16',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     trafficLightPosition: { x: 18, y: 22 },

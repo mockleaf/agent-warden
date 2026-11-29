@@ -1041,4 +1041,23 @@ test('覆盖敏感路径分号管道边界、双引号子命令、xargs/find 间
   assert.notEqual(title, '...');
   assert.ok(title.includes('REDACTED'));
   assert.ok(!title.includes('SecretKeyAtBoundary1234567890'));
+
+  // 4. npx 临时缓存目录启动时，自动将零依赖 CLI 同步至稳定目录，防止缓存清理后钩子失效
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-npx-'));
+  try {
+    const fakeNpxPkg = path.join(tmpRoot, '_npx', 'hash123', 'node_modules', 'agent-warden');
+    const fakeCliDir = path.join(fakeNpxPkg, 'dist-server', 'cli');
+    fs.mkdirSync(fakeCliDir, { recursive: true });
+    fs.writeFileSync(path.join(fakeNpxPkg, 'dist-server', 'package.json'), '{"type":"module"}\n');
+    fs.writeFileSync(path.join(fakeCliDir, 'warden.js'), '#!/usr/bin/env node\n');
+
+    const cfgDir = path.join(tmpRoot, 'cfg');
+    const fw = new FirewallService(cfgDir);
+    const snippets = fw.buildHookSnippets(fakeNpxPkg);
+    const expectedPersistentCli = path.join(cfgDir, 'runtime-cli', 'cli', 'warden.js');
+    assert.ok(fs.existsSync(expectedPersistentCli), '应自动同步 CLI 脚本至持久配置目录');
+    assert.ok(snippets.wardenBinCommand.includes('runtime-cli'), '生成的钩子命令应指向持久目录而非 _npx 临时缓存');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

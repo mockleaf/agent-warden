@@ -1,29 +1,69 @@
 # 🛡️ Agent Warden
 
-**A local flight recorder, token cost estimator and runaway-action firewall for AI coding agents.**
+**A local flight recorder, token cost radar & `PreToolUse` runaway firewall for AI coding agents.**
 
 English | [简体中文](./README.zh-CN.md)
 
+[![CI](https://github.com/mockleaf/agent-warden/actions/workflows/ci.yml/badge.svg)](https://github.com/mockleaf/agent-warden/actions/workflows/ci.yml)
+[![Releases](https://img.shields.io/github/v/release/mockleaf/agent-warden?include_prereleases&label=Desktop%20App&color=34d399)](https://github.com/mockleaf/agent-warden/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
-[![Local-First](https://img.shields.io/badge/Privacy-On--Device-38bdf8.svg)](#privacy)
-[![Agents](https://img.shields.io/badge/Reads-Codex%20%7C%20Claude%20Code%20%7C%20Antigravity-f59e0b.svg)](#)
+[![Local-First](https://img.shields.io/badge/Privacy-100%25%20On--Device-38bdf8.svg)](#privacy)
+[![Agents](https://img.shields.io/badge/Supports-Claude%20Code%20%7C%20Codex%20%7C%20Gemini-f59e0b.svg)](#features)
 
-When you run several coding agents in parallel — directly, or through a multi-agent workspace — three things tend to go wrong: an agent keeps retrying the same failing command, it reads a `.env` file or private key, or it runs something irreversible like `rm -rf`.
+When you run several coding agents in parallel — directly or inside a multi-agent workspace — three things tend to go wrong: an agent loops on the same failing command burning tokens, reads a `.env` file or private key, or executes something irreversible like `rm -rf` or `git push --force`.
 
-Agent Warden reads the session logs these tools already write to your disk, shows what each session roughly cost and what it touched, and can sit in front of every tool call as a `PreToolUse` hook. No account, no cloud service; it only listens on `127.0.0.1`.
+**Agent Warden** indexes the session logs your agents already write to disk, shows what each session roughly cost and touched, and sits in front of every tool call as a local `PreToolUse` circuit breaker. Zero accounts, zero cloud telemetry — binds strictly to `127.0.0.1`.
+
+<p align="center">
+  <img src="./assets/demo.gif" alt="Agent Warden — 10-second live overview, 15s countdown firewall & share card demo" width="100%" />
+</p>
+
+## Try in 5 Seconds
+
+### Option 1 · One-Line Zero-Install CLI (Node.js 22.13+)
+
+Zero runtime dependencies (~220 KB download) — scans your local sessions and opens the dashboard in your browser immediately:
+
+```bash
+npx agent-warden          # launch local web radar at http://127.0.0.1:4789
+npx agent-warden status   # instant one-shot terminal summary
+```
+
+### Option 2 · Native Desktop App (Menu-Bar / Tray + Instant Popup Approval)
+
+Download the pre-built installer from [**GitHub Releases**](https://github.com/mockleaf/agent-warden/releases):
+
+| Platform | Installer | Highlights |
+| :--- | :--- | :--- |
+| **macOS** (Apple Silicon & Intel) | `.dmg` | Menu-bar live spend ticker; auto-pops window in `0ms` on intercept *(unsigned: right-click → Open on first launch)* |
+| **Windows** (x64) | `.exe` (NSIS) | System tray shield + built-in runtime for hooks (no Node install needed) |
+| **Linux** (x64) | `.AppImage` | Portable single-file app + persistent `~/.agent-warden/runtime-cli` hook sync |
+
+### Option 3 · Run from Source
+
+Requires Node.js 22.13+ (24 LTS recommended) and `pnpm`:
+
+```bash
+git clone https://github.com/mockleaf/agent-warden.git
+cd agent-warden
+pnpm install
+
+pnpm run desktop   # native desktop window + menu-bar / tray icon
+pnpm start         # local web dashboard in your browser
+```
 
 ## Features
 
-- **Zero-config history scan** of `~/.codex`, `~/.claude` and `~/.gemini/antigravity`: estimated spend, prompt-cache savings, per-project ranking and a 14-day trend. Forked Codex sessions are de-duplicated so shared history is counted once.
-- **Runaway loop breaker**: trips when the same tool is called with identical arguments N times in a row (default 3).
-- **Secret shield**: flags access to `.env*`, SSH keys, `auth.json`, `.npmrc`, `*.pem`, and redacts API keys, database URLs and PEM blocks before anything is displayed.
-- **Destructive command blocker**: `rm -rf`, `git reset --hard`, `git push --force`, `DROP/TRUNCATE`, `chmod -R 777`, `mkfs`/`dd`. Only shell tools are inspected, so code you write that merely *mentions* these commands is not flagged.
-- **Hold-to-approve** modal with a 15-second countdown (auto-blocks on timeout), or fully automatic blocking.
-- **Shareable report card**, with workspace names masked by default.
-- Chinese / English UI.
+- **Zero-config history scan** of `~/.codex` (including `archived_sessions`), `~/.claude`, and `~/.gemini/antigravity`: estimated API-equivalent spend, prompt-cache savings, per-project leaderboard, and a 14-day local-date burn chart. Forked Codex sessions and multi-chunk Claude streams are de-duplicated so shared history is counted once.
+- **Runaway loop breaker**: trips when the same tool is called with identical functional arguments N times in a row (default 3; ignores harmless polling tools and resets cleanly when manually approved).
+- **Secret & credential shield**: flags access to `.env*`, SSH keys, `auth.json`, `~/.aws/credentials`, `~/.kube/config`, `.npmrc`, `*.pem`, and redacts API keys, database URLs, and PEM blocks on-device before anything is rendered.
+- **Linear-time (`O(N)`) destructive command blocker**: catches `rm -rf` / `rm ./dist -rf`, `git reset --hard`, `git push --force` / `+main` (while allowing safe `--force-with-lease`), `DROP/TRUNCATE`, `chmod -R 777`, `mkfs`/`dd`, `xargs` / `find -exec`, and `bash -lc "..."` / `"$(...)"` subcommands — without scanning code bodies or commit messages.
+- **15-second hold-to-approve modal**: pauses the agent tool call with a live countdown (auto-blocks on timeout or `Ctrl+C` disconnect), or switch to fully automatic blocking.
+- **Shareable Retina report card**, with workspace names masked by default (`Workspace #1 · #2 · #3`).
+- Instant **English / 简体中文** toggle.
 
 > [!NOTE]
-> Costs are **estimates**, not invoices. Built-in per-model rates are rough defaults. Override them in `~/.agent-warden/pricing.json`:
+> Costs are **estimates**, not invoices. Built-in per-model rates are rough defaults. Override them anytime in `~/.agent-warden/pricing.json` (hot-reloaded on next rescan):
 >
 > ```json
 > { "rules": [ { "match": "gpt-6", "inputPerMillion": 2, "cachedInputPerMillion": 0.5, "outputPerMillion": 8, "contextWindow": 400000 } ] }
@@ -31,62 +71,41 @@ Agent Warden reads the session logs these tools already write to your disk, show
 >
 > `match` is a case-insensitive substring of the model name; the first matching rule wins.
 
-## Quick start (from source)
+## Connect Real-Time Guardrails (`PreToolUse`)
 
-Requires Node.js 22.13+ (24 LTS recommended) and pnpm.
-
-```bash
-git clone https://github.com/yeyongjian1/agent-warden.git
-cd agent-warden
-pnpm install
-
-pnpm run desktop   # desktop window + menu-bar / tray icon
-pnpm start         # local web dashboard in your browser
-node dist-server/cli/warden.js status   # one-shot terminal summary (after a build)
-```
-
-## Desktop installers
-
-Installers (macOS `.dmg`, Windows `.exe`, Linux `.AppImage`) are built by GitHub Actions when a `v*` tag is pushed and attached to a draft Release. Builds are currently **unsigned**: on macOS, right-click the app and choose *Open* the first time.
-
-To build locally: `pnpm run dist` (or `pnpm run dist:dir` for an unpacked app).
-
-## Connect real-time guardrails
-
-Open the **Live Firewall** tab and copy the snippet for your agent:
+Open the **Live Firewall** tab and copy the generated snippet for your agent:
 
 | Agent | Config file | Extra step |
 | :--- | :--- | :--- |
-| Claude Code | `~/.claude/settings.json` | — |
-| OpenAI Codex | `~/.codex/hooks.json` | Run `/hooks` in Codex to approve the new hook |
+| **Claude Code** | `~/.claude/settings.json` | — |
+| **OpenAI Codex** | `~/.codex/hooks.json` | Run `/hooks` in Codex to approve the new hook |
 
-Both use the `PreToolUse` hook format `{ "hooks": [ { "type": "command", "command": "...", "timeout": 30 } ] }`. The generated command embeds the full absolute runtime path (or the desktop app's built-in runtime via `ELECTRON_RUN_AS_NODE=1`), so hooks work reliably even when your agent is launched from the macOS Dock without `~/.nvm` on `PATH`.
+Both use the standard `PreToolUse` command hook format (`exit 2` + `stderr` feedback on block). The generated command embeds the full absolute runtime path (or the desktop app's built-in runtime via `ELECTRON_RUN_AS_NODE=1`), so hooks work reliably even when your agent is launched from the macOS Dock without `~/.nvm` on `PATH`.
 
-If Agent Warden is not running, the hook **allows** the call (fail-open), so closing Warden never blocks your agents.
+If Agent Warden is closed, the hook **fails open** (`exit 0`), so quitting Warden never stalls your terminal workflow. Want to test without touching configs? Use the **1-Click Live Firewall Playground** in the UI.
 
-You can try the whole flow without configuring anything: the **1-Click Playground** in the Live Firewall tab simulates a retry loop, a `.env` read and an `rm -rf`.
+## Privacy & Security
 
-## Privacy
-
-- Everything runs locally; the server binds to `127.0.0.1` only and rejects cross-origin requests.
-- Logs are read, never modified or uploaded.
-- Settings live in `~/.agent-warden/` with `0600` permissions.
+- **100% On-Device**: binds exclusively to `127.0.0.1` with strict `Host`, `Origin`, `Sec-Fetch-Site`, and `Content-Security-Policy` (`default-src 'self'`) guards.
+- **Read-Only Telemetry**: agent transcripts are read locally, never modified or uploaded anywhere.
+- **Restricted Config Permissions**: `~/.agent-warden/` files are written with `0600` user-only permissions.
 
 ## Architecture
 
-- `src/server/services/` — log parsers (`CodexLogParser`, `ClaudeLogParser`, `AntigravityLogParser`), `CodexSessionAssembler`, `PricingCalculator`, `RiskDetector`, `FirewallService`, `SessionScannerService`
-- `src/server/controllers/` — thin HTTP + Server-Sent Events controller
-- `src/cli/` — `warden` CLI (`serve`, `hook`, `status`)
-- `electron/` — desktop shell and tray
-- `src/client/` — React 19 + Tailwind v4 dashboard
+- `src/server/services/` — `CodexLogParser`, `CodexSessionAssembler`, `ClaudeLogParser`, `AntigravityLogParser`, `PricingCalculator`, `RiskDetector`, `FirewallService`, `SessionScannerService`, `RuntimeSecurityHelper`
+- `src/server/controllers/` — thin loopback HTTP + Server-Sent Events controller
+- `src/cli/` — zero-dependency `agent-warden` / `warden` CLI (`serve`, `hook`, `status`)
+- `electron/` — native desktop shell, tray ticker, and instant intercept window popup
+- `src/client/` — React 19 + Tailwind CSS v4 dashboard
 
 ## Development
 
 ```bash
-pnpm test        # type-safe build + unit tests
-pnpm run dev     # server + Vite with hot reload
+pnpm test          # strict TypeScript build + 28 unit & integration tests
+pnpm run dev       # backend + Vite hot reload
+pnpm run dist      # package native desktop installer locally
 ```
 
 ## License
 
-MIT
+[MIT](./LICENSE)

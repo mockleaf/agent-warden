@@ -4,9 +4,13 @@
   "description": "Local flight recorder, token cost estimator & runaway-action firewall for AI coding agents (Claude Code, Codex, Antigravity).",
   "license": "MIT",
   "author": "mock",
+  "homepage": "https://github.com/mockleaf/agent-warden",
   "repository": {
     "type": "git",
-    "url": "https://github.com/yeyongjian1/agent-warden.git"
+    "url": "https://github.com/mockleaf/agent-warden.git"
+  },
+  "bugs": {
+    "url": "https://github.com/mockleaf/agent-warden/issues"
   },
   "type": "module",
   "main": "electron/main.cjs",
@@ -15,6 +19,7 @@
     "node": ">=22.13"
   },
   "bin": {
+    "agent-warden": "./dist-server/cli/warden.js",
     "warden": "./dist-server/cli/warden.js"
   },
   "files": [
@@ -22,6 +27,8 @@
     "dist-server",
     "!dist-server/tests",
     "electron",
+    "!electron/icon.icns",
+    "!electron/icon.ico",
     "README.md",
     "README.zh-CN.md",
     "LICENSE"
@@ -68,11 +75,13 @@
   "build": {
     "appId": "dev.agentwarden.desktop",
     "productName": "Agent Warden",
+    "icon": "electron/icon.png",
     "files": [
       "dist-ui/**",
       "dist-server/**",
       "!dist-server/tests/**",
-      "electron/**",
+      "electron/main.cjs",
+      "electron/icon.png",
       "package.json"
     ],
     "asarUnpack": [
@@ -82,6 +91,7 @@
       "output": "release"
     },
     "mac": {
+      "icon": "electron/icon.icns",
       "target": [
         {
           "target": "dmg",
@@ -94,6 +104,7 @@
       "category": "public.app-category.developer-tools"
     },
     "win": {
+      "icon": "electron/icon.ico",
       "target": [
         "nsis"
       ]
