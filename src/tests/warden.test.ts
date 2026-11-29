@@ -12,6 +12,7 @@ import { CodexLogParser } from '../server/services/CodexLogParser.js';
 import { CodexSessionAssembler } from '../server/services/CodexSessionAssembler.js';
 import { FileScanHelper } from '../server/services/FileScanHelper.js';
 import { FirewallService } from '../server/services/FirewallService.js';
+import { HookInstallerService } from '../server/services/HookInstallerService.js';
 import { PricingCalculator } from '../server/services/PricingCalculator.js';
 import { RiskDetector } from '../server/services/RiskDetector.js';
 import { RuntimeSecurityHelper } from '../server/services/RuntimeSecurityHelper.js';
@@ -1052,12 +1053,126 @@ test('覆盖敏感路径分号管道边界、双引号子命令、xargs/find 间
     fs.writeFileSync(path.join(fakeCliDir, 'warden.js'), '#!/usr/bin/env node\n');
 
     const cfgDir = path.join(tmpRoot, 'cfg');
-    const fw = new FirewallService(cfgDir);
+    const fw = new FirewallService(cfgDir, tmpRoot);
     const snippets = fw.buildHookSnippets(fakeNpxPkg);
     const expectedPersistentCli = path.join(cfgDir, 'runtime-cli', 'cli', 'warden.js');
     assert.ok(fs.existsSync(expectedPersistentCli), '应自动同步 CLI 脚本至持久配置目录');
     assert.ok(snippets.wardenBinCommand.includes('runtime-cli'), '生成的钩子命令应指向持久目录而非 _npx 临时缓存');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('HookInstallerService 支持无损合并、自动备份、卸载还原、应用搬迁自愈及卸载后失败放行', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-hook-inst-'));
+  try {
+    // 1. 预置用户已有的 Claude 配置（含 permissions、PostToolUse 及用户自己的 eslint PreToolUse 钩子）
+    const claudeDir = path.join(tmpHome, '.claude');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    const claudeSettingsPath = path.join(claudeDir, 'settings.json');
+    fs.writeFileSync(
+      claudeSettingsPath,
+      JSON.stringify(
+        {
+          permissions: { allow: ['Read'] },
+          hooks: {
+            PreToolUse: [{ matcher: 'Write', hooks: [{ type: 'command', command: 'eslint --quiet' }] }],
+            PostToolUse: [{ hooks: [{ type: 'command', command: 'prettier --check .' }] }],
+          },
+        },
+        null,
+        2
+      )
+    );
+
+    // 预置损坏的 Codex 配置文件，验证绝不强行覆盖损坏文件
+    const codexDir = path.join(tmpHome, '.codex');
+    fs.mkdirSync(codexDir, { recursive: true });
+    const codexHooksPath = path.join(codexDir, 'hooks.json');
+    const brokenContent = '{ "hooks": [ broken json ';
+    fs.writeFileSync(codexHooksPath, brokenContent);
+
+    const fw = new FirewallService(path.join(tmpHome, '.agent-warden'), tmpHome);
+    const srv = new WardenServer(process.cwd(), undefined, fw);
+    const port = await srv.start(0);
+    try {
+      // 2. 通过 HTTP 接口保护损坏的配置文件不被覆盖
+      const badRes = await fetch(`http://127.0.0.1:${port}/api/hooks/manage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: 'codex', action: 'install' }),
+      });
+      assert.equal(badRes.status, 422, '遇到语法错误的配置文件应返回 422 拒绝覆盖');
+      assert.equal(fs.readFileSync(codexHooksPath, 'utf8'), brokenContent, '原损坏文件内容必须原封不动保留');
+
+      // 3. 一键接入 Claude Code（重复点击两次验证幂等不重复追加）
+      for (let i = 0; i < 2; i++) {
+        const okRes = await fetch(`http://127.0.0.1:${port}/api/hooks/manage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target: 'claude', action: 'install' }),
+        });
+        assert.equal(okRes.status, 200);
+      }
+
+      assert.ok(fs.existsSync(`${claudeSettingsPath}.warden.bak`), '修改前应自动生成 .warden.bak 备份文件');
+      const merged = JSON.parse(fs.readFileSync(claudeSettingsPath, 'utf8')) as {
+        permissions: { allow: string[] };
+        hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }>; PostToolUse: unknown[] };
+      };
+      assert.deepEqual(merged.permissions.allow, ['Read'], '用户的 permissions 配置必须完整保留');
+      assert.equal(merged.hooks.PostToolUse.length, 1, '用户的 PostToolUse 钩子必须完整保留');
+      assert.equal(merged.hooks.PreToolUse.length, 2, '重复点击接入不得产生重复钩子项');
+      assert.equal(merged.hooks.PreToolUse[0]?.hooks[0]?.command, 'eslint --quiet');
+
+      // 4. 验证安装位置搬迁自愈：旧路径钩子在应用启动时自动更新为新路径，未安装的客户端不被触碰
+      fs.unlinkSync(codexHooksPath);
+      const installer = new HookInstallerService(tmpHome);
+      installer.install('claude', "if [ -x '/Downloads/OldWarden' ] && [ -f '/Downloads/warden.js' ]; then '/Downloads/OldWarden' '/Downloads/warden.js' hook; fi");
+      installer.autoRepairIfInstalled("if [ -x '/Applications/Warden' ] && [ -f '/Applications/warden.js' ]; then '/Applications/Warden' '/Applications/warden.js' hook; fi");
+      const repaired = fs.readFileSync(claudeSettingsPath, 'utf8');
+      assert.ok(repaired.includes('/Applications/Warden'), '已接入的旧路径钩子应自动自愈更新为新路径');
+      assert.equal(fs.existsSync(codexHooksPath), false, '未接入过的客户端不得在启动自愈时被静默创建配置');
+
+      // 5. 验证应用被直接拖入废纸篓（二进制不存在）时，钩子命令以退出码 0 静默放行，不报错阻塞终端
+      if (process.platform !== 'win32') {
+        const missingCmd = HookInstallerService.buildFailSafeHookCommand(
+          '/nonexistent/Agent Warden.app/Contents/MacOS/Agent Warden',
+          '/nonexistent/warden.js',
+          true,
+          'darwin'
+        );
+        const shellExit = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
+          const child = spawn('/bin/sh', ['-c', missingCmd]);
+          let stderr = '';
+          child.stderr.on('data', (d: Buffer) => {
+            stderr += d.toString('utf8');
+          });
+          child.on('close', (code) => resolve({ code, stderr }));
+          child.stdin.end('{}');
+        });
+        assert.equal(shellExit.code, 0, '桌面应用被删除后钩子应静默返回退出码 0 放行');
+        assert.equal(shellExit.stderr, '');
+      }
+
+      // 6. 一键卸载后仅移除 Warden 钩子，用户的 eslint 与 PostToolUse 原样保留
+      const uninstRes = await fetch(`http://127.0.0.1:${port}/api/hooks/manage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: 'claude', action: 'uninstall' }),
+      });
+      assert.equal(uninstRes.status, 200);
+      const afterUninstall = JSON.parse(fs.readFileSync(claudeSettingsPath, 'utf8')) as {
+        permissions: { allow: string[] };
+        hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }>; PostToolUse: unknown[] };
+      };
+      assert.equal(afterUninstall.hooks.PreToolUse.length, 1);
+      assert.equal(afterUninstall.hooks.PreToolUse[0]?.hooks[0]?.command, 'eslint --quiet');
+      assert.equal(afterUninstall.hooks.PostToolUse.length, 1);
+    } finally {
+      await srv.stop();
+    }
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });

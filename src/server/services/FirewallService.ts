@@ -12,6 +12,7 @@ import {
   RiskSeverity,
 } from '../../shared/types.js';
 import { RiskDetector } from './RiskDetector.js';
+import { HookInstallerService, HookInstallTarget, HookMutationResult } from './HookInstallerService.js';
 
 interface PendingDecision {
   resolve: (allowed: boolean) => void;
@@ -25,6 +26,7 @@ export class FirewallService {
   private static readonly MAX_STREAK_SESSIONS = 500;
   private readonly configDir: string;
   private readonly policyFile: string;
+  private readonly hookInstaller: HookInstallerService;
   private policy: FirewallPolicy;
   private readonly events: InterceptEvent[] = [];
   private readonly pendingMap = new Map<string, PendingDecision>();
@@ -65,9 +67,10 @@ export class FirewallService {
     return next;
   }
 
-  constructor(configDir = path.join(os.homedir(), '.agent-warden')) {
+  constructor(configDir = path.join(os.homedir(), '.agent-warden'), homeDir = os.homedir()) {
     this.configDir = configDir;
     this.policyFile = path.join(this.configDir, 'policy.json');
+    this.hookInstaller = new HookInstallerService(homeDir);
     this.policy = this.loadPolicy();
   }
 
@@ -120,13 +123,13 @@ export class FirewallService {
   }
 
   /**
-   * 生成可直接粘贴到 Claude Code 与 Codex 的 PreToolUse 钩子配置片段。
-   * - 命令行模式下写入当前 Node 可执行文件的绝对路径（解决 nvm/Homebrew 在 macOS 程序坞环境下找不到 node 的问题）；
-   * - npx / pnpm dlx 临时缓存模式下自动将零依赖 CLI 同步至 ~/.agent-warden/runtime-cli，清缓存后钩子依然长期有效；
-   * - 桌面安装包模式下通过 ELECTRON_RUN_AS_NODE=1 复用应用内置运行时，用户电脑没装 Node 也能正常执行拦截；
-   * - Linux AppImage 模式下将轻量 CLI 脚本同步至 ~/.agent-warden/runtime-cli 并指向持久 APPIMAGE 路径，避免临时挂载目录重启失效。
+   * 解析当前运行形态下的可执行文件与 CLI 脚本路径（兼容源码/npx/桌面安装版/Windows便携版/Linux AppImage）
    */
-  public buildHookSnippets(projectRootPath: string): DashboardSnapshot['hookSnippets'] {
+  private resolveHookRuntime(projectRootPath: string): {
+    execBin: string;
+    cliScript: string;
+    isElectronRuntime: boolean;
+  } {
     let execBin = process.execPath;
     let cliScript = path
       .join(projectRootPath, 'dist-server', 'cli', 'warden.js')
@@ -134,18 +137,68 @@ export class FirewallService {
 
     const isElectronRuntime = Boolean(process.versions && process.versions.electron);
     const isEphemeralPkgExec = /[\\/](?:_npx|dlx)[\\/]/i.test(projectRootPath);
+    const isWindowsPortable = isElectronRuntime && process.platform === 'win32' && Boolean(process.env.PORTABLE_EXECUTABLE_DIR);
+
     if (isElectronRuntime && process.platform === 'linux' && process.env.APPIMAGE) {
       const syncedCli = this.syncCliRuntime(projectRootPath);
       if (syncedCli) {
         execBin = process.env.APPIMAGE;
         cliScript = syncedCli;
       }
-    } else if (!isElectronRuntime && isEphemeralPkgExec) {
+    } else if ((!isElectronRuntime && isEphemeralPkgExec) || isWindowsPortable) {
       const syncedCli = this.syncCliRuntime(projectRootPath);
       if (syncedCli) {
         cliScript = syncedCli;
       }
     }
+
+    return { execBin, cliScript, isElectronRuntime };
+  }
+
+  /**
+   * 一键在 Claude Code 或 Codex 中安装/卸载 Warden 钩子，并通知前端刷新接入状态
+   */
+  public manageClientHook(
+    projectRootPath: string,
+    target: HookInstallTarget,
+    action: 'install' | 'uninstall'
+  ): HookMutationResult {
+    if (action === 'uninstall') {
+      const res = this.hookInstaller.uninstall(target);
+      if (res.ok) this.notify();
+      return res;
+    }
+    const { execBin, cliScript, isElectronRuntime } = this.resolveHookRuntime(projectRootPath);
+    const failSafeCmd = HookInstallerService.buildFailSafeHookCommand(
+      execBin,
+      cliScript,
+      isElectronRuntime,
+      process.platform
+    );
+    const res = this.hookInstaller.install(target, failSafeCmd);
+    if (res.ok) this.notify();
+    return res;
+  }
+
+  /**
+   * 应用启动时若检测到已接入过钩子但安装路径发生迁移（如拖入 Applications 或重开便携版），自动修正路径
+   */
+  public autoRepairClientHooks(projectRootPath: string): void {
+    const { execBin, cliScript, isElectronRuntime } = this.resolveHookRuntime(projectRootPath);
+    const failSafeCmd = HookInstallerService.buildFailSafeHookCommand(
+      execBin,
+      cliScript,
+      isElectronRuntime,
+      process.platform
+    );
+    this.hookInstaller.autoRepairIfInstalled(failSafeCmd);
+  }
+
+  /**
+   * 生成可直接粘贴到 Claude Code 与 Codex 的 PreToolUse 钩子配置片段，并附带本机实时接入状态
+   */
+  public buildHookSnippets(projectRootPath: string): DashboardSnapshot['hookSnippets'] {
+    const { execBin, cliScript, isElectronRuntime } = this.resolveHookRuntime(projectRootPath);
 
     const wardenBinCommand = FirewallService.formatHookCommand(
       execBin,
@@ -174,6 +227,7 @@ export class FirewallService {
       claudeSettingsJson: JSON.stringify(claudeObj, null, 2),
       codexHooksJson: JSON.stringify(codexObj, null, 2),
       wardenBinCommand,
+      targets: this.hookInstaller.getStatusMap(),
     };
   }
 

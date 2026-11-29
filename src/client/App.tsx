@@ -69,6 +69,20 @@ export const App: React.FC = () => {
     await fetchSnapshot();
   };
 
+  const handleManageHook = async (
+    target: 'claude' | 'codex',
+    action: 'install' | 'uninstall'
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const res = await fetch('/api/hooks/manage', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target, action }),
+    });
+    const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+    await fetchSnapshot();
+    return { ok: Boolean(res.ok && body.ok), error: body.error };
+  };
+
   const pendingEvent = snapshot?.interceptEvents.find((e) => e.status === 'pending');
   // 仅在 macOS Electron 无边框窗口内且窗口未超宽居中时预留左上角红黄绿系统按钮避让宽度
   const isMacDesktop =
@@ -168,6 +182,7 @@ export const App: React.FC = () => {
                 onUpdatePolicy={handleUpdatePolicy}
                 onSimulate={handleSimulate}
                 onResolveEvent={handleResolveEvent}
+                onManageHook={handleManageHook}
               />
             )}
             {activeTab === 'sessions' && (

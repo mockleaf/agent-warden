@@ -29,15 +29,21 @@ npx agent-warden          # launch local web radar at http://127.0.0.1:4789
 npx agent-warden status   # instant one-shot terminal summary
 ```
 
-### Option 2 · Native Desktop App (Menu-Bar / Tray + Instant Popup Approval)
+### Option 2 · Out-of-the-Box Native Desktop App (No Node.js Needed)
 
-Download the pre-built installer from [**GitHub Releases**](https://github.com/mockleaf/agent-warden/releases):
+Download the pre-built installer for your system from [**GitHub Releases**](https://github.com/mockleaf/agent-warden/releases) — bundles its own runtime, lives in your menu bar / system tray, and supports **1-Click Hook Connection** inside the UI:
 
-| Platform | Installer | Highlights |
+| Platform | Package | Highlights & First-Launch Note |
 | :--- | :--- | :--- |
-| **macOS** (Apple Silicon & Intel) | `.dmg` | Menu-bar live spend ticker; auto-pops window in `0ms` on intercept *(unsigned: right-click → Open on first launch)* |
-| **Windows** (x64) | `.exe` (NSIS) | System tray shield + built-in runtime for hooks (no Node install needed) |
-| **Linux** (x64) | `.AppImage` | Portable single-file app + persistent `~/.agent-warden/runtime-cli` hook sync |
+| **macOS · Apple Silicon** (M1–M4) | `Agent-Warden-*-mac-arm64.dmg` | Menu-bar live spend ticker + `0ms` popup on intercept + Launch at Login toggle |
+| **macOS · Intel** | `Agent-Warden-*-mac-x64.dmg` | Same full native experience for Intel Macs |
+| **Windows 10 / 11 · Installer** | `Agent-Warden-Setup-*-win-x64.exe` | Custom install folder (`C:\` or `D:\`), Desktop/Start shortcuts, close-to-tray shield |
+| **Windows 10 / 11 · Portable** | `Agent-Warden-Portable-*-win-x64.exe` | Zero-install single `.exe` — double-click and run anywhere |
+| **Linux** (x64) | `Agent-Warden-*-linux-x64.AppImage` | Single-file portable app (`chmod +x` and run) |
+
+> **First-launch tip (open-source unsigned builds):**
+> - **macOS**: After dragging `Agent Warden.app` into `Applications`, right-click → **Open** (or run `xattr -cr "/Applications/Agent Warden.app"` once in Terminal if macOS Gatekeeper blocks it).
+> - **Windows**: If SmartScreen shows *"Windows protected your PC"*, click **More info → Run anyway**.
 
 ### Option 3 · Run from Source
 
@@ -73,7 +79,7 @@ pnpm start         # local web dashboard in your browser
 
 ## Connect Real-Time Guardrails (`PreToolUse`)
 
-Open the **Live Firewall** tab and copy the generated snippet for your agent:
+Open the **Live Firewall** tab and click **1-Click Connect** next to **Claude Code** or **OpenAI Codex** — Agent Warden automatically backs up your config (`.warden.bak`) and merges only its own `PreToolUse` entry without touching your other settings (or copy the JSON manually):
 
 | Agent | Config file | Extra step |
 | :--- | :--- | :--- |
@@ -101,7 +107,7 @@ If Agent Warden is closed, the hook **fails open** (`exit 0`), so quitting Warde
 ## Development
 
 ```bash
-pnpm test          # strict TypeScript build + 28 unit & integration tests
+pnpm test          # strict TypeScript build + 29 unit & integration tests
 pnpm run dev       # backend + Vite hot reload
 pnpm run dist      # package native desktop installer locally
 ```

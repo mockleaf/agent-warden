@@ -157,6 +157,18 @@ export interface HookEvaluateResult {
 }
 
 /**
+ * 单个 AI 客户端钩子自动接入状态（用于桌面端/网页端一键接入与一键移除）
+ */
+export interface HookTargetStatus {
+  target: 'claude' | 'codex';
+  displayPath: string;
+  /** 本机是否存在对应客户端目录（~/.claude 或 ~/.codex） */
+  agentDetected: boolean;
+  /** 当前配置文件中是否已挂载 Warden 实时拦截钩子 */
+  installed: boolean;
+}
+
+/**
  * 仪表盘首屏完整快照数据
  */
 export interface DashboardSnapshot {
@@ -193,5 +205,6 @@ export interface DashboardSnapshot {
     claudeSettingsJson: string;
     codexHooksJson: string;
     wardenBinCommand: string;
+    targets?: Record<'claude' | 'codex', HookTargetStatus>;
   };
 }

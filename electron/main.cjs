@@ -133,6 +133,14 @@ function createMainWindow() {
     return { action: 'deny' };
   });
 
+  // Windows / Linux 点右上角关闭按钮时最小化隐藏到系统托盘继续后台防闯祸，仅通过托盘菜单“退出”才彻底关闭
+  mainWindow.on('close', (event) => {
+    if (!isQuitting && tray && process.platform !== 'darwin') {
+      event.preventDefault();
+      mainWindow.hide();
+    }
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -147,6 +155,16 @@ function createMenuBarTray() {
     tray.setTitle(' Warden');
   }
   tray.setToolTip('Agent Warden — 本地 AI 账单雷达与安全防火墙');
+
+  // Windows / Linux 单击或双击右下角托盘盾牌图标立即恢复主窗口
+  tray.on('click', () => {
+    if (process.platform !== 'darwin') {
+      showMainWindow();
+    }
+  });
+  tray.on('double-click', showMainWindow);
+
+  const supportsLoginItem = process.platform === 'darwin' || process.platform === 'win32';
 
   const refreshTrayStats = async () => {
     try {
@@ -163,16 +181,47 @@ function createMenuBarTray() {
         `Agent Warden · est. $${snap.totals.estimatedCostUsd.toFixed(2)} (cache saved $${snap.totals.cacheSavedUsd.toFixed(2)})`
       );
 
-      const contextMenu = Menu.buildFromTemplate([
+      const loginSettings =
+        supportsLoginItem && app.isPackaged
+          ? app.getLoginItemSettings({ args: ['--hidden'] })
+          : { openAtLogin: false };
+
+      const menuTemplate = [
         {
           label: `已扫描 ${snap.totals.sessionCount} 个会话 · 缓存省 $${snap.totals.cacheSavedUsd.toFixed(2)}`,
           enabled: false,
         },
         { type: 'separator' },
         { label: '打开 Agent Warden 控制台', click: showMainWindow },
+      ];
+
+      if (supportsLoginItem) {
+        menuTemplate.push({
+          label: '开机自动启动守护',
+          type: 'checkbox',
+          checked: Boolean(loginSettings.openAtLogin),
+          enabled: app.isPackaged,
+          click: (menuItem) => {
+            app.setLoginItemSettings({
+              openAtLogin: menuItem.checked,
+              openAsHidden: true,
+              args: ['--hidden'],
+            });
+          },
+        });
+      }
+
+      menuTemplate.push(
         { type: 'separator' },
-        { label: '退出 Agent Warden', role: 'quit' },
-      ]);
+        {
+          label: '退出 Agent Warden',
+          click: () => {
+            app.quit();
+          },
+        }
+      );
+
+      const contextMenu = Menu.buildFromTemplate(menuTemplate);
       tray.setContextMenu(contextMenu);
 
       if (pendingCount > 0) {
@@ -207,8 +256,15 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(async () => {
     try {
       await bootEmbeddedServer();
-      createMainWindow();
       createMenuBarTray();
+
+      // 开机随系统静默自启时仅驻留顶部菜单栏/托盘，不打扰用户桌面；双击正常打开时直接展示主窗口
+      const openedHiddenOnMac =
+        process.platform === 'darwin' && app.isPackaged && Boolean(app.getLoginItemSettings().wasOpenedAsHidden);
+      const startedHidden = openedHiddenOnMac || process.argv.includes('--hidden');
+      if (!startedHidden) {
+        createMainWindow();
+      }
     } catch (err) {
       dialog.showErrorBox(
         'Agent Warden 启动失败',
@@ -219,29 +275,30 @@ if (!app.requestSingleInstanceLock()) {
     }
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        createMainWindow();
-      }
+      showMainWindow();
     });
   });
 
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') {
+    if (!tray && process.platform !== 'darwin') {
       app.quit();
     }
   });
 
-  // Electron 不会等待 before-quit 中的异步任务，这里先拦下退出，关完服务再真正退出
+  // Electron 不会等待 before-quit 中的异步任务，这里先置位退出标记并关完服务再真正退出
   app.on('before-quit', (event) => {
-    if (isQuitting || !serverInstance) {
+    if (isQuitting) {
       return;
     }
-    event.preventDefault();
     isQuitting = true;
     if (trayTimer) {
       clearInterval(trayTimer);
       trayTimer = null;
     }
+    if (!serverInstance) {
+      return;
+    }
+    event.preventDefault();
     serverInstance.stop().finally(() => app.quit());
   });
 }

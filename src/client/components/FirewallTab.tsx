@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Check, Copy, Lock, Play, ShieldCheck, Zap } from 'lucide-react';
+import { Check, Copy, Lock, Play, PlugZap, ShieldCheck, Unplug, Zap } from 'lucide-react';
 import { DashboardSnapshot, FirewallPolicy } from '../../shared/types';
 import { I18N, Locale } from '../../shared/i18n';
 import { formatRelativeTime, formatUsd, getProviderMeta, getRiskCategoryMeta } from '../utils/formatters';
@@ -10,10 +10,14 @@ interface FirewallTabProps {
   onUpdatePolicy: (patch: Partial<FirewallPolicy>) => Promise<void>;
   onSimulate: (scenario: 'loop' | 'secret' | 'command') => Promise<void>;
   onResolveEvent: (eventId: string, action: 'approve' | 'block') => Promise<void>;
+  onManageHook: (
+    target: 'claude' | 'codex',
+    action: 'install' | 'uninstall'
+  ) => Promise<{ ok: boolean; error?: string }>;
 }
 
 /**
- * 防闯祸实时防火墙面板：左右等高对称布局、单行演练按钮、自动折行代码框与双语时间线
+ * 防闯祸实时防火墙面板：左右等高对称布局、单行演练按钮、一键接入/断开钩子与双语时间线
  */
 export const FirewallTab: React.FC<FirewallTabProps> = ({
   snapshot,
@@ -21,17 +25,36 @@ export const FirewallTab: React.FC<FirewallTabProps> = ({
   onUpdatePolicy,
   onSimulate,
   onResolveEvent,
+  onManageHook,
 }) => {
   const i18nRoot = I18N[locale];
   const t = i18nRoot.firewall;
   const { policy, interceptEvents, recentRisks, hookSnippets } = snapshot;
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [busyTarget, setBusyTarget] = useState<'claude' | 'codex' | null>(null);
+  const [hookError, setHookError] = useState<string | null>(null);
 
   const copySnippet = async (key: string, text: string) => {
     await navigator.clipboard.writeText(text);
     setCopiedKey(key);
     setTimeout(() => setCopiedKey(null), 1800);
   };
+
+  const toggleHook = async (target: 'claude' | 'codex', installed: boolean) => {
+    setBusyTarget(target);
+    setHookError(null);
+    try {
+      const res = await onManageHook(target, installed ? 'uninstall' : 'install');
+      if (!res.ok && res.error) {
+        setHookError(res.error);
+      }
+    } finally {
+      setBusyTarget(null);
+    }
+  };
+
+  const claudeInstalled = Boolean(hookSnippets.targets?.claude?.installed);
+  const codexInstalled = Boolean(hookSnippets.targets?.codex?.installed);
 
   return (
     <div className="space-y-6">
@@ -166,18 +189,50 @@ export const FirewallTab: React.FC<FirewallTabProps> = ({
             <h2 className="text-base font-semibold text-white">{t.hookTitle}</h2>
             <p className="mt-1 text-xs text-slate-400">{t.hookDesc}</p>
 
+            {hookError && (
+              <div className="mt-2.5 rounded-xl border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+                {hookError}
+              </div>
+            )}
+
             <div className="mt-3 space-y-3">
               <div className="rounded-xl border border-white/10 bg-slate-950 p-3">
-                <div className="mb-1.5 flex items-center justify-between text-xs text-slate-400">
-                  <span>Claude Code (~/.claude/settings.json)</span>
-                  <button
-                    type="button"
-                    onClick={() => void copySnippet('claude', hookSnippets.claudeSettingsJson)}
-                    className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300"
-                  >
-                    {copiedKey === 'claude' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                    {copiedKey === 'claude' ? i18nRoot.copiedShort : i18nRoot.copyBtnShort}
-                  </button>
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium text-slate-200">Claude Code (~/.claude/settings.json)</span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                        claudeInstalled
+                          ? 'border-emerald-500/30 bg-emerald-500/15 text-emerald-300'
+                          : 'border-white/10 bg-slate-900 text-slate-400'
+                      }`}
+                    >
+                      {claudeInstalled ? t.connectedBadge : t.notConnectedBadge}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busyTarget === 'claude'}
+                      onClick={() => void toggleHook('claude', claudeInstalled)}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                        claudeInstalled
+                          ? 'border border-white/15 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                          : 'bg-emerald-600 text-white hover:bg-emerald-500'
+                      }`}
+                    >
+                      {claudeInstalled ? <Unplug className="h-3.5 w-3.5" /> : <PlugZap className="h-3.5 w-3.5" />}
+                      {claudeInstalled ? t.disconnectBtn : t.connectBtn}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void copySnippet('claude', hookSnippets.claudeSettingsJson)}
+                      className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300"
+                    >
+                      {copiedKey === 'claude' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copiedKey === 'claude' ? i18nRoot.copiedShort : i18nRoot.copyBtnShort}
+                    </button>
+                  </div>
                 </div>
                 <pre className="overflow-x-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-slate-300">
                   {hookSnippets.claudeSettingsJson}
@@ -185,16 +240,42 @@ export const FirewallTab: React.FC<FirewallTabProps> = ({
               </div>
 
               <div className="rounded-xl border border-white/10 bg-slate-950 p-3">
-                <div className="mb-1.5 flex items-center justify-between text-xs text-slate-400">
-                  <span>OpenAI Codex (~/.codex/hooks.json)</span>
-                  <button
-                    type="button"
-                    onClick={() => void copySnippet('codex', hookSnippets.codexHooksJson)}
-                    className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300"
-                  >
-                    {copiedKey === 'codex' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                    {copiedKey === 'codex' ? i18nRoot.copiedShort : i18nRoot.copyBtnShort}
-                  </button>
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium text-slate-200">OpenAI Codex (~/.codex/hooks.json)</span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                        codexInstalled
+                          ? 'border-emerald-500/30 bg-emerald-500/15 text-emerald-300'
+                          : 'border-white/10 bg-slate-900 text-slate-400'
+                      }`}
+                    >
+                      {codexInstalled ? t.connectedBadge : t.notConnectedBadge}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busyTarget === 'codex'}
+                      onClick={() => void toggleHook('codex', codexInstalled)}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                        codexInstalled
+                          ? 'border border-white/15 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                          : 'bg-emerald-600 text-white hover:bg-emerald-500'
+                      }`}
+                    >
+                      {codexInstalled ? <Unplug className="h-3.5 w-3.5" /> : <PlugZap className="h-3.5 w-3.5" />}
+                      {codexInstalled ? t.disconnectBtn : t.connectBtn}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void copySnippet('codex', hookSnippets.codexHooksJson)}
+                      className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300"
+                    >
+                      {copiedKey === 'codex' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copiedKey === 'codex' ? i18nRoot.copiedShort : i18nRoot.copyBtnShort}
+                    </button>
+                  </div>
                 </div>
                 <pre className="overflow-x-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-slate-300">
                   {hookSnippets.codexHooksJson}

@@ -25,6 +25,8 @@ const STATIC_CSP =
 export class WardenServer {
   private readonly server: http.Server;
   private readonly uiDistDir: string;
+  private readonly projectRoot: string;
+  private readonly firewallService: FirewallService;
   private readonly apiController: ApiController;
   // 是否由本实例写入了 runtime.json（退出时据此清理）
   private recordedRuntime = false;
@@ -34,6 +36,8 @@ export class WardenServer {
     scannerService = new SessionScannerService(),
     firewallService = new FirewallService()
   ) {
+    this.projectRoot = projectRoot;
+    this.firewallService = firewallService;
     this.uiDistDir = path.resolve(projectRoot, 'dist-ui');
     this.apiController = new ApiController(scannerService, firewallService, projectRoot);
 
@@ -76,6 +80,7 @@ export class WardenServer {
       const boundPort = await this.listenOnce(port);
       if (recordRuntime) {
         RuntimeSecurityHelper.writeRuntimePort(boundPort);
+        this.firewallService.autoRepairClientHooks(this.projectRoot);
       }
       return boundPort;
     } catch (err) {
@@ -84,6 +89,7 @@ export class WardenServer {
         const fallbackPort = await this.listenOnce(0);
         if (recordRuntime) {
           RuntimeSecurityHelper.writeRuntimePort(fallbackPort);
+          this.firewallService.autoRepairClientHooks(this.projectRoot);
         }
         return fallbackPort;
       }

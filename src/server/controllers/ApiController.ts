@@ -105,6 +105,23 @@ export class ApiController {
       return;
     }
 
+    if (req.method === 'POST' && pathname === '/api/hooks/manage') {
+      const parsed = await RuntimeSecurityHelper.readBoundedJsonBody<Record<string, unknown>>(req);
+      if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object') {
+        this.sendJson(res, parsed.statusCode || 400, { error: 'Invalid request body' });
+        return;
+      }
+      const target = parsed.data.target === 'claude' || parsed.data.target === 'codex' ? parsed.data.target : null;
+      const action = parsed.data.action === 'install' || parsed.data.action === 'uninstall' ? parsed.data.action : null;
+      if (!target || !action) {
+        this.sendJson(res, 400, { error: 'target (claude|codex) and action (install|uninstall) are required' });
+        return;
+      }
+      const result = this.firewallService.manageClientHook(this.projectRoot, target, action);
+      this.sendJson(res, result.ok ? 200 : 422, result);
+      return;
+    }
+
     if (req.method === 'POST' && pathname === '/api/guard/simulate') {
       const parsed = await RuntimeSecurityHelper.readBoundedJsonBody<Record<string, unknown>>(req);
       if (!parsed.ok) {

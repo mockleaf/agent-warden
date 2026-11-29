@@ -92,6 +92,10 @@
     },
     "mac": {
       "icon": "electron/icon.icns",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "artifactName": "Agent-Warden-${version}-mac-${arch}.${ext}",
       "target": [
         {
           "target": "dmg",
@@ -103,15 +107,58 @@
       ],
       "category": "public.app-category.developer-tools"
     },
+    "dmg": {
+      "contents": [
+        {
+          "x": 140,
+          "y": 180
+        },
+        {
+          "x": 400,
+          "y": 180,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    },
     "win": {
       "icon": "electron/icon.ico",
       "target": [
-        "nsis"
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
       ]
     },
+    "nsis": {
+      "artifactName": "Agent-Warden-Setup-${version}-win-${arch}.${ext}",
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Agent Warden"
+    },
+    "portable": {
+      "artifactName": "Agent-Warden-Portable-${version}-win-${arch}.${ext}"
+    },
     "linux": {
+      "artifactName": "Agent-Warden-${version}-linux-${arch}.${ext}",
       "target": [
-        "AppImage"
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        }
       ],
       "category": "Development"
     },

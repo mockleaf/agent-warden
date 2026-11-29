@@ -29,15 +29,21 @@ npx agent-warden          # 启动本地可视化面板 http://127.0.0.1:4789
 npx agent-warden status   # 在终端直接输出本机账单与风险速览
 ```
 
-### 方式二 · 下载原生桌面安装包（常驻菜单栏/托盘 + 秒级自动弹窗）
+### 方式二 · 开箱即用原生桌面安装包（电脑没装 Node 也能直接用）
 
-前往 [**GitHub Releases**](https://github.com/mockleaf/agent-warden/releases) 下载对应系统安装包：
+前往 [**GitHub Releases**](https://github.com/mockleaf/agent-warden/releases) 下载对应系统安装包——内置独立运行时、关窗常驻顶部菜单栏/右下角系统托盘、支持开机静默自启与**界面内一键接入钩子**：
 
-| 系统平台 | 安装包格式 | 特性说明 |
+| 系统与硬件 | 安装包文件名 | 特性说明 |
 | :--- | :--- | :--- |
-| **macOS**（Apple Silicon & Intel） | `.dmg` | 顶部菜单栏实时显示累计花费；关掉主窗口后遇到高危操作仍会 `0ms` 自动弹回审批窗（未签名包首次请右键选择“打开”） |
-| **Windows**（x64） | `.exe`（NSIS） | 系统托盘常驻盾牌 + 钩子直接复用内置运行时（电脑没装 Node 也能拦截） |
-| **Linux**（x64） | `.AppImage` | 免安装单文件运行，自动将轻量 CLI 同步至固定目录，重启不失效 |
+| **macOS · Apple Silicon**（M1–M4） | `Agent-Warden-*-mac-arm64.dmg` | 顶部菜单栏实时显示花费；拦截瞬间 `0ms` 自动弹回审批窗；支持开机自启 |
+| **macOS · Intel 芯片** | `Agent-Warden-*-mac-x64.dmg` | 面向 Intel 款 Mac 的独立原生安装包 |
+| **Windows 10 / 11 · 向导安装版** | `Agent-Warden-Setup-*-win-x64.exe` | 支持自选安装路径（如 D 盘），点 `×` 最小化常驻右下角托盘，自带干净卸载向导 |
+| **Windows 10 / 11 · 免安装绿色版** | `Agent-Warden-Portable-*-win-x64.exe` | 免安装单文件便携版，不写注册表，双击即用 |
+| **Linux**（x64） | `Agent-Warden-*-linux-x64.AppImage` | 单文件免安装运行（`chmod +x` 后直接启动） |
+
+> **开源免证书包首次打开提示：**
+> - **macOS**：拖入 `Applications` 后首次请**右键图标 → 打开**；若系统提示“已损坏/无法验证开发者”，在终端执行一次 `xattr -cr "/Applications/Agent Warden.app"` 即可正常打开。
+> - **Windows**：首次启动若弹出蓝色保护框，点击 **更多信息 → 仍要运行** 即可。
 
 ### 方式三 · 从源码运行
 
@@ -73,7 +79,7 @@ pnpm start         # 在浏览器打开本地控制台
 
 ## 接入真实 AI 实时拦截（`PreToolUse`）
 
-打开“防闯祸防火墙”页，复制生成的配置粘贴到对应文件即可：
+打开“防闯祸防火墙”页，点击 **「一键接入」** 即可自动备份原配置（`.warden.bak`）并安全合并钩子（即使后续直接删除桌面应用也会自动失败放行，绝不阻塞终端）；也可以手动复制粘贴：
 
 | 工具 | 配置文件 | 额外步骤 |
 | :--- | :--- | :--- |
@@ -93,7 +99,7 @@ pnpm start         # 在浏览器打开本地控制台
 ## 开发与打包
 
 ```bash
-pnpm test          # 构建并运行全部 28 项单元与集成测试
+pnpm test          # 构建并运行全部 29 项单元与集成测试
 pnpm run dev       # 后端 + Vite 热更新开发模式
 pnpm run dist      # 在本机打包桌面安装程序
 ```

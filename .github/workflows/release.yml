@@ -1,4 +1,4 @@
-# 推送 v* 标签时，在三大系统上分别打包安装程序，并上传到 GitHub Release 草稿（需手动确认后才会公开）
+# 推送 v* 标签时：三大系统并行构建测试 -> 统一汇总到唯一一个 GitHub Release 草稿（附 SHA256 校验值与双语安装指引）
 name: Release
 
 on:
@@ -23,9 +23,75 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # 先完整构建前后端产物，再跑全量单元与集成测试，最后打包桌面安装程序上传至 Release 草稿
       - run: pnpm run build
       - run: node --test dist-server/tests/warden.test.js
-      - run: pnpm exec electron-builder --publish always
+      - name: Package desktop installers
+        run: pnpm exec electron-builder --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Upload built installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ matrix.os }}
+          path: |
+            release/*.dmg
+            release/*.exe
+            release/*.AppImage
+            release/latest*.yml
+            release/*.blockmap
+          if-no-files-found: error
+
+  publish-draft:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform installers
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums and unified Draft Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd dist-artifacts
+          ls -lh
+          sha256sum *.dmg *.exe *.AppImage > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          cat <<EOF > ../release-notes.md
+          ## 🛡️ Agent Warden ${TAG} — Out-of-the-Box Desktop Installers
+
+          ### 📦 Downloads / 安装包下载
+
+          | Platform / 系统平台 | File / 安装包 | Notes / 说明 |
+          | :--- | :--- | :--- |
+          | **macOS · Apple Silicon** (M1–M4) | \`Agent-Warden-*-mac-arm64.dmg\` | Native ARM64 · Menu-bar ticker & 1-click hook setup |
+          | **macOS · Intel** | \`Agent-Warden-*-mac-x64.dmg\` | Native Intel x64 |
+          | **Windows 10/11 · Setup** | \`Agent-Warden-Setup-*-win-x64.exe\` | Custom install dir + Desktop/Start shortcuts + System tray |
+          | **Windows 10/11 · Portable** | \`Agent-Warden-Portable-*-win-x64.exe\` | Zero-install single executable (免安装绿色单文件版) |
+          | **Linux · x64** | \`Agent-Warden-*-linux-x64.AppImage\` | Portable single-file AppImage |
+
+          ### 🚀 First-Launch Tips / 首次打开提示（开源免证书版）
+          - **macOS**: Drag \`Agent Warden.app\` to \`Applications\`, then right-click → **Open**. If Gatekeeper reports it cannot be opened, run once in Terminal:
+            \`\`\`bash
+            xattr -cr "/Applications/Agent Warden.app"
+            \`\`\`
+          - **Windows**: If SmartScreen prompts *"Windows protected your PC"*, click **More info → Run anyway** (更多信息 → 仍要运行).
+          EOF
+
+          # 清理同标签下可能残留的旧草稿，确保永远只存在唯一一份完整草稿 Release
+          OLD_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq '.[] | select(.draft == true and .tag_name == "'"${TAG}"'") | .id' || true)
+          for id in $OLD_IDS; do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}"
+          done
+
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --draft \
+            --title "Agent Warden ${TAG}" \
+            --notes-file ../release-notes.md \
+            ./*
