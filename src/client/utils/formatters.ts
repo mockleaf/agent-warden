@@ -25,6 +25,15 @@ export function formatUsd(amount: number): string {
 }
 
 /**
+ * 按本机时区格式化 YYYY-MM-DD 日期（用于导出战报文件名，避免凌晨时段取到前一天 UTC 日期）
+ */
+export function formatLocalDate(d = new Date()): string {
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${month}-${day}`;
+}
+
+/**
  * 格式化相对时间说明
  */
 export function formatRelativeTime(iso: string, locale: Locale): string {

@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Download } from 'lucide-react';
 import { DashboardSnapshot } from '../../shared/types';
 import { I18N, Locale } from '../../shared/i18n';
-import { formatTokens, formatUsd } from '../utils/formatters';
+import { formatLocalDate, formatTokens, formatUsd } from '../utils/formatters';
 
 interface ShareCardTabProps {
   snapshot: DashboardSnapshot;
@@ -168,7 +168,7 @@ export const ShareCardTab: React.FC<ShareCardTabProps> = ({ snapshot, locale }) 
     const canvas = canvasRef.current;
     if (!canvas) return;
     const link = document.createElement('a');
-    link.download = `agent-warden-report-${new Date().toISOString().slice(0, 10)}.png`;
+    link.download = `agent-warden-report-${formatLocalDate()}.png`;
     link.href = canvas.toDataURL('image/png');
     link.click();
   };

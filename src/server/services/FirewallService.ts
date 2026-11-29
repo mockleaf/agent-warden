@@ -121,20 +121,38 @@ export class FirewallService {
 
   /**
    * 生成可直接粘贴到 Claude Code 与 Codex 的 PreToolUse 钩子配置片段。
-   * 两者均采用 { matcher?, hooks: [{ type: 'command', command, timeout }] } 嵌套结构；
-   * 桌面安装包内脚本位于 app.asar 中无法被 node 直接执行，需改指向解包目录 app.asar.unpacked。
+   * - 命令行模式下写入当前 Node 可执行文件的绝对路径（解决 nvm/Homebrew 在 macOS 程序坞环境下找不到 node 的问题）；
+   * - 桌面安装包模式下通过 ELECTRON_RUN_AS_NODE=1 复用应用内置运行时，用户电脑没装 Node 也能正常执行拦截；
+   * - Linux AppImage 模式下将轻量 CLI 脚本同步至 ~/.agent-warden/runtime-cli 并指向持久 APPIMAGE 路径，避免临时挂载目录重启失效。
    */
   public buildHookSnippets(projectRootPath: string): DashboardSnapshot['hookSnippets'] {
-    const cliScript = path
+    let execBin = process.execPath;
+    let cliScript = path
       .join(projectRootPath, 'dist-server', 'cli', 'warden.js')
       .replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
-    const wardenBinCommand = `node "${cliScript}" hook`;
+
+    const isElectronRuntime = Boolean(process.versions && process.versions.electron);
+    if (isElectronRuntime && process.platform === 'linux' && process.env.APPIMAGE) {
+      const syncedCli = this.syncAppImageCliRuntime(projectRootPath);
+      if (syncedCli) {
+        execBin = process.env.APPIMAGE;
+        cliScript = syncedCli;
+      }
+    }
+
+    const wardenBinCommand = FirewallService.formatHookCommand(
+      execBin,
+      cliScript,
+      isElectronRuntime,
+      process.platform
+    );
+
     // 人工审批最长等待 15 秒，钩子超时留出余量
     const hookEntry = { type: 'command', command: wardenBinCommand, timeout: 30 };
 
     const claudeObj = {
       hooks: {
-        PreToolUse: [{ matcher: 'Bash|Read|Edit|Write', hooks: [hookEntry] }],
+        PreToolUse: [{ matcher: 'Bash|Read|Edit|MultiEdit|Write|NotebookEdit', hooks: [hookEntry] }],
       },
     };
 
@@ -153,13 +171,88 @@ export class FirewallService {
   }
 
   /**
+   * POSIX Shell 单引号安全包裹：杜绝路径包含 $ 或反引号时被当作变量/子命令展开
+   */
+  private static quotePosixArg(arg: string): string {
+    return `'${arg.replace(/'/g, `'\\''`)}'`;
+  }
+
+  /**
+   * 按目标操作系统拼接合法的终端钩子命令（Windows 采用 cmd /d /s /c，macOS/Linux 采用单引号严格转义）
+   */
+  public static formatHookCommand(
+    execBin: string,
+    cliScript: string,
+    isElectronRuntime: boolean,
+    platform: NodeJS.Platform
+  ): string {
+    if (platform === 'win32') {
+      if (!isElectronRuntime) {
+        return `"${execBin}" "${cliScript}" hook`;
+      }
+      return `cmd /d /s /c "set "ELECTRON_RUN_AS_NODE=1" && "${execBin}" "${cliScript}" hook"`;
+    }
+    const qExec = FirewallService.quotePosixArg(execBin);
+    const qCli = FirewallService.quotePosixArg(cliScript);
+    if (!isElectronRuntime) {
+      return `${qExec} ${qCli} hook`;
+    }
+    return `/usr/bin/env ELECTRON_RUN_AS_NODE=1 ${qExec} ${qCli} hook`;
+  }
+
+  /**
+   * Linux AppImage 运行在临时随机挂载点 /tmp/.mount_xxx 下：将零外部依赖的 CLI 同步至稳定用户目录，防止重启后钩子失效
+   */
+  private syncAppImageCliRuntime(projectRootPath: string): string | null {
+    try {
+      const srcDir = path
+        .join(projectRootPath, 'dist-server')
+        .replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
+      if (!fs.existsSync(srcDir)) {
+        return null;
+      }
+      const targetDir = path.join(this.configDir, 'runtime-cli');
+      fs.mkdirSync(this.configDir, { recursive: true, mode: 0o700 });
+      fs.cpSync(srcDir, targetDir, { recursive: true, force: true });
+      const targetCli = path.join(targetDir, 'cli', 'warden.js');
+      return fs.existsSync(targetCli) ? targetCli : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 归一化外部传入的待检参数，防止非字符串 rawInput 等异常入参导致进程崩溃
+   */
+  public static normalizeHookRequest(raw: unknown): Required<HookEvaluateRequest> {
+    const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+    const p = obj.provider;
+    const provider =
+      p === 'codex' || p === 'claude' || p === 'antigravity' || p === 'simulator' ? p : 'claude';
+    const sessionId = typeof obj.sessionId === 'string' && obj.sessionId.trim() ? obj.sessionId : 'live-session';
+    const toolName = typeof obj.toolName === 'string' && obj.toolName.trim() ? obj.toolName : 'Bash';
+    let rawInput = '';
+    if (typeof obj.rawInput === 'string') {
+      rawInput = obj.rawInput;
+    } else if (obj.rawInput !== undefined && obj.rawInput !== null) {
+      try {
+        rawInput = JSON.stringify(obj.rawInput);
+      } catch {
+        rawInput = '';
+      }
+    }
+    return { provider, sessionId, toolName, rawInput };
+  }
+
+  /**
    * 核心安检入口：评估即将执行的 AI 工具调用，决定放行、自动掐断或挂起等待人工确认
    */
-  public async evaluateToolCall(req: HookEvaluateRequest, waitTimeoutMs = 15_000): Promise<HookEvaluateResult> {
-    const provider = req.provider || 'claude';
-    const sessionId = req.sessionId || 'live-session';
-    const toolName = req.toolName || 'Bash';
-    const rawInput = req.rawInput || '';
+  public async evaluateToolCall(
+    req: HookEvaluateRequest,
+    waitTimeoutMs = 15_000,
+    abortSignal?: AbortSignal
+  ): Promise<HookEvaluateResult> {
+    const { provider, sessionId, toolName, rawInput } = FirewallService.normalizeHookRequest(req);
 
     let matchedRisk: {
       category: RiskCategory;
@@ -255,8 +348,10 @@ export class FirewallService {
     }
     this.notify();
 
-    // 直接拦截模式或无人值守：立即拒绝
-    if (autoBlock) {
+    // 直接拦截模式、无人值守或调用方连接已提前断开：立即拒绝
+    if (autoBlock || abortSignal?.aborted) {
+      event.status = 'blocked';
+      this.notify();
       return {
         allowed: false,
         reason: `[Agent Warden Blocked] ${event.reason}`,
@@ -264,16 +359,33 @@ export class FirewallService {
       };
     }
 
-    // 人工审批挂起模式：等待用户在界面点“放行”或“掐断”，超时默认自动拦截保安全
+    // 人工审批挂起模式：等待用户在界面点“放行”或“掐断”；超时或调用方 Ctrl+C 断连时立即收敛为拦截
     const allowed = await new Promise<boolean>((resolve) => {
+      const onAbort = () => {
+        if (!this.pendingMap.has(event.id)) return;
+        clearTimeout(timer);
+        this.pendingMap.delete(event.id);
+        event.status = 'blocked';
+        this.notify();
+        resolve(false);
+      };
+
       const timer = setTimeout(() => {
+        abortSignal?.removeEventListener('abort', onAbort);
         this.pendingMap.delete(event.id);
         event.status = 'blocked';
         this.notify();
         resolve(false);
       }, waitTimeoutMs);
 
-      this.pendingMap.set(event.id, { resolve, timer });
+      abortSignal?.addEventListener('abort', onAbort, { once: true });
+      this.pendingMap.set(event.id, {
+        resolve: (ok: boolean) => {
+          abortSignal?.removeEventListener('abort', onAbort);
+          resolve(ok);
+        },
+        timer,
+      });
     });
 
     return {
@@ -300,6 +412,10 @@ export class FirewallService {
     }
 
     target.status = action === 'approve' ? 'approved' : 'blocked';
+    // 用户明确放行死循环重试后，重置该会话的连续重复计数，满下一轮阈值才重新提示
+    if (action === 'approve' && target.category === 'loop_retry') {
+      this.sessionStreaks.delete(target.sessionId);
+    }
     const pending = this.pendingMap.get(eventId);
     if (pending) {
       clearTimeout(pending.timer);

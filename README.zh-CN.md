@@ -29,7 +29,7 @@ Agent Warden 读取这些工具本来就写在本机硬盘上的会话日志，�
 
 ## 从源码运行
 
-需要 Node.js 20+ 和 pnpm。
+需要 Node.js 22.13+（推荐 24 LTS）和 pnpm。
 
 ```bash
 git clone https://github.com/yeyongjian1/agent-warden.git
@@ -56,7 +56,7 @@ node dist-server/cli/warden.js status   # 终端快速摘要（需先构建）
 | Claude Code | `~/.claude/settings.json` | 无 |
 | OpenAI Codex | `~/.codex/hooks.json` | 在 Codex 中输入 `/hooks` 审核启用 |
 
-两者都使用 `PreToolUse` 钩子格式 `{ "hooks": [ { "type": "command", "command": "...", "timeout": 30 } ] }`，钩子命令需要本机 `PATH` 里有 Node.js 20+。
+两者都使用 `PreToolUse` 钩子格式 `{ "hooks": [ { "type": "command", "command": "...", "timeout": 30 } ] }`。生成的命令自带完整绝对运行路径（桌面安装包版直接复用内置运行时），即使从程序坞启动 AI 工具、环境变量里没有 `nvm` 也能正常生效。
 
 Agent Warden 没有运行时，钩子会**放行**（失败放行），关掉 Warden 不会卡住你的 AI 工具。
 

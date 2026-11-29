@@ -33,7 +33,7 @@ Agent Warden reads the session logs these tools already write to your disk, show
 
 ## Quick start (from source)
 
-Requires Node.js 20+ and pnpm.
+Requires Node.js 22.13+ (24 LTS recommended) and pnpm.
 
 ```bash
 git clone https://github.com/yeyongjian1/agent-warden.git
@@ -60,7 +60,7 @@ Open the **Live Firewall** tab and copy the snippet for your agent:
 | Claude Code | `~/.claude/settings.json` | — |
 | OpenAI Codex | `~/.codex/hooks.json` | Run `/hooks` in Codex to approve the new hook |
 
-Both use the `PreToolUse` hook format `{ "hooks": [ { "type": "command", "command": "...", "timeout": 30 } ] }`. The hook command needs Node.js 20+ on your `PATH`.
+Both use the `PreToolUse` hook format `{ "hooks": [ { "type": "command", "command": "...", "timeout": 30 } ] }`. The generated command embeds the full absolute runtime path (or the desktop app's built-in runtime via `ELECTRON_RUN_AS_NODE=1`), so hooks work reliably even when your agent is launched from the macOS Dock without `~/.nvm` on `PATH`.
 
 If Agent Warden is not running, the hook **allows** the call (fail-open), so closing Warden never blocks your agents.
 

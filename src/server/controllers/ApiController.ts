@@ -8,6 +8,7 @@ import { SessionScannerService } from '../services/SessionScannerService.js';
  * 轻量 HTTP 接口控制层：只负责请求安全准入、参数接收与响应输出，所有业务逻辑均委托给 Service 层
  */
 export class ApiController {
+  private static readonly MAX_SSE_CLIENTS = 32;
   private readonly scannerService: SessionScannerService;
   private readonly firewallService: FirewallService;
   private readonly projectRoot: string;
@@ -19,8 +20,9 @@ export class ApiController {
     this.projectRoot = projectRoot;
 
     this.firewallService.subscribe(() => this.broadcastEvent('firewall_updated'));
-    // 有控制台页面连着实时推送，才算有人能点“放行/掐断”
-    this.firewallService.setApproverProbe(() => this.sseClients.size > 0);
+    // 桌面应用进程在后台驻留菜单栏时始终视为有人值守（拦截时自动唤起窗口）；纯命令行服务则看是否有网页连接
+    const isDesktopApp = Boolean(process.versions && process.versions.electron);
+    this.firewallService.setApproverProbe(() => isDesktopApp || this.sseClients.size > 0);
   }
 
   /**
@@ -65,21 +67,33 @@ export class ApiController {
         this.sendJson(res, parsed.statusCode || 400, { error: 'Invalid request body' });
         return;
       }
-      const result = await this.firewallService.evaluateToolCall(parsed.data);
-      this.sendJson(res, 200, result);
+      // 终端按 Ctrl+C 中断钩子调用导致连接提前关闭时，立即取消挂起等待并收起界面弹窗
+      const disconnectAbort = new AbortController();
+      res.once('close', () => {
+        if (!res.writableEnded) {
+          disconnectAbort.abort();
+        }
+      });
+      const result = await this.firewallService.evaluateToolCall(parsed.data, 15_000, disconnectAbort.signal);
+      if (!disconnectAbort.signal.aborted && !res.writableEnded) {
+        this.sendJson(res, 200, result);
+      }
       return;
     }
 
     if (req.method === 'POST' && pathname === '/api/guard/resolve') {
-      const parsed = await RuntimeSecurityHelper.readBoundedJsonBody<{
-        eventId: string;
-        action: 'approve' | 'block';
-      }>(req);
-      if (!parsed.ok) {
+      const parsed = await RuntimeSecurityHelper.readBoundedJsonBody<Record<string, unknown>>(req);
+      if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object') {
         this.sendJson(res, parsed.statusCode || 400, { error: 'Invalid request body' });
         return;
       }
-      const resolved = this.firewallService.resolvePendingEvent(parsed.data.eventId, parsed.data.action);
+      const eventId = typeof parsed.data.eventId === 'string' ? parsed.data.eventId : '';
+      const action = parsed.data.action === 'approve' || parsed.data.action === 'block' ? parsed.data.action : null;
+      if (!eventId || !action) {
+        this.sendJson(res, 400, { error: 'eventId and valid action (approve|block) are required' });
+        return;
+      }
+      const resolved = this.firewallService.resolvePendingEvent(eventId, action);
       if (!resolved.event) {
         this.sendJson(res, 404, { error: 'Event not found' });
       } else if (!resolved.ok) {
@@ -92,14 +106,15 @@ export class ApiController {
     }
 
     if (req.method === 'POST' && pathname === '/api/guard/simulate') {
-      const parsed = await RuntimeSecurityHelper.readBoundedJsonBody<{
-        scenario: 'loop' | 'secret' | 'command';
-      }>(req);
+      const parsed = await RuntimeSecurityHelper.readBoundedJsonBody<Record<string, unknown>>(req);
       if (!parsed.ok) {
         this.sendJson(res, parsed.statusCode || 400, { error: 'Invalid request body' });
         return;
       }
-      void this.firewallService.triggerSimulation(parsed.data.scenario || 'secret');
+      const rawScenario = parsed.data && typeof parsed.data === 'object' ? parsed.data.scenario : undefined;
+      const scenario =
+        rawScenario === 'loop' || rawScenario === 'secret' || rawScenario === 'command' ? rawScenario : 'secret';
+      void this.firewallService.triggerSimulation(scenario);
       this.sendJson(res, 202, { started: true });
       return;
     }
@@ -118,10 +133,20 @@ export class ApiController {
   }
 
   private attachSseClient(req: IncomingMessage, res: ServerResponse): void {
+    // 超过连接上限时淘汰最早的闲置连接，避免句柄耗尽
+    if (this.sseClients.size >= ApiController.MAX_SSE_CLIENTS) {
+      const oldest = this.sseClients.values().next().value;
+      if (oldest) {
+        oldest.end();
+        this.sseClients.delete(oldest);
+      }
+    }
+
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
+      'X-Content-Type-Options': 'nosniff',
     });
     res.write('data: {"type":"connected"}\n\n');
     this.sseClients.add(res);

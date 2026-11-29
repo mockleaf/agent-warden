@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SessionSummary } from '../../shared/types.js';
+import { SessionDailyBucket, SessionSummary } from '../../shared/types.js';
 import { FileScanHelper } from './FileScanHelper.js';
 import { PricingCalculator } from './PricingCalculator.js';
 import { RiskDetector, ToolCallSample } from './RiskDetector.js';
@@ -45,9 +45,12 @@ export class ClaudeLogParser {
     let cachedInput = 0;
     let outputTokens = 0;
     let peakContextTokens = 0;
+    let totalCostUsd = 0;
+    let totalSavedUsd = 0;
 
     const seenUsageKeys = new Set<string>();
     const seenToolUseIds = new Set<string>();
+    const bucketMap = new Map<string, SessionDailyBucket>();
     const toolCalls: ToolCallSample[] = [];
 
     for (const row of rows) {
@@ -76,8 +79,17 @@ export class ClaudeLogParser {
         if (isTypedPrompt) {
           turnCount += 1;
         }
-        if (!firstPrompt && typeof content === 'string') {
-          firstPrompt = content;
+        if (!firstPrompt) {
+          if (typeof content === 'string') {
+            firstPrompt = content;
+          } else if (Array.isArray(content)) {
+            const textBlock = (content as Array<Record<string, unknown>>).find(
+              (b) => b.type === 'text' && typeof b.text === 'string' && b.text.trim()
+            );
+            if (textBlock) {
+              firstPrompt = textBlock.text as string;
+            }
+          }
         }
       }
 
@@ -105,6 +117,27 @@ export class ClaudeLogParser {
           cachedInput += cacheRead;
           outputTokens += out;
           peakContextTokens = Math.max(peakContextTokens, inp + cacheRead + cacheCreate);
+
+          const stepCost = PricingCalculator.calculateCost(model, inp + cacheCreate, cacheRead, out);
+          totalCostUsd += stepCost.estimatedCostUsd;
+          totalSavedUsd += stepCost.cacheSavedUsd;
+
+          const dayKey = FileScanHelper.toLocalDateKey(ts);
+          if (dayKey && inp + cacheCreate + cacheRead + out > 0) {
+            const existing = bucketMap.get(dayKey);
+            if (existing) {
+              existing.tokens += inp + cacheCreate + cacheRead + out;
+              existing.costUsd = Number((existing.costUsd + stepCost.estimatedCostUsd).toFixed(4));
+              existing.savedUsd = Number((existing.savedUsd + stepCost.cacheSavedUsd).toFixed(4));
+            } else {
+              bucketMap.set(dayKey, {
+                date: dayKey,
+                tokens: inp + cacheCreate + cacheRead + out,
+                costUsd: stepCost.estimatedCostUsd,
+                savedUsd: stepCost.cacheSavedUsd,
+              });
+            }
+          }
         }
       }
 
@@ -137,7 +170,7 @@ export class ClaudeLogParser {
     }
 
     const totalInput = uncachedInput + cachedInput;
-    const costInfo = PricingCalculator.calculateCost(model, uncachedInput, cachedInput, outputTokens);
+    const rateInfo = PricingCalculator.getRateForModel(model);
     const projectName = FileScanHelper.extractProjectName(projectPath);
     const title = FileScanHelper.cleanTitle(firstPrompt, `Claude · ${projectName}`);
     const riskFindings = RiskDetector.analyzeSessionToolCalls(
@@ -165,10 +198,11 @@ export class ClaudeLogParser {
       outputTokens,
       reasoningTokens: 0,
       totalTokens: totalInput + outputTokens,
-      contextWindowLimit: costInfo.contextWindowLimit,
+      contextWindowLimit: rateInfo.contextWindow,
       peakContextTokens,
-      estimatedCostUsd: costInfo.estimatedCostUsd,
-      cacheSavedUsd: costInfo.cacheSavedUsd,
+      estimatedCostUsd: Number(totalCostUsd.toFixed(4)),
+      cacheSavedUsd: Number(totalSavedUsd.toFixed(4)),
+      dailyBuckets: Array.from(bucketMap.values()),
       riskFindings,
     };
   }

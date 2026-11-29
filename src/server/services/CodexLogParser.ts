@@ -9,6 +9,8 @@ import { RiskDetector, ToolCallSample } from './RiskDetector.js';
  */
 export interface CodexUsageRecord {
   dedupKey: string;
+  timestamp: string;
+  model: string;
   input: number;
   cached: number;
   output: number;
@@ -43,9 +45,9 @@ export interface CodexRawSession {
  * OpenAI Codex 本地会话日志解析器（读取 ~/.codex/sessions 目录下的全部 .jsonl 文件）
  */
 export class CodexLogParser {
-  // 工具输出、推理内容、环境快照等行体积大且用不到，解析前直接跳过
+  // 工具输出、推理内容、加密压缩快照、环境状态等行体积大且用不到，解析前直接跳过
   private static readonly SKIP_LINE_RE =
-    /"type":\s*"(?:function_call_output|custom_tool_call_output|reasoning|world_state|additional_tools)"/;
+    /"type":\s*"(?:function_call_output|custom_tool_call_output|reasoning|world_state|additional_tools|compaction)"/;
   private readonly codexHome: string;
 
   constructor(codexHome = path.join(os.homedir(), '.codex')) {
@@ -142,6 +144,8 @@ export class CodexLogParser {
         if (usage) {
           const record: CodexUsageRecord = {
             dedupKey: '',
+            timestamp: ts,
+            model,
             input: Number(usage.input_tokens || 0),
             cached: Number(usage.cached_input_tokens || 0),
             output: Number(usage.output_tokens || 0),
@@ -244,7 +248,12 @@ export class CodexLogParser {
 
     // 旧版日志：没有逐条用量记录时，用 token_count 的累计最大值作为整份文件的用量
     if (usages.length === 0 && legacyTotalMax.input + legacyTotalMax.output > 0) {
-      usages.push({ dedupKey: `${fileStem}|legacy_token_count`, ...legacyTotalMax });
+      usages.push({
+        dedupKey: `${fileStem}|legacy_token_count`,
+        timestamp: updatedAt || startedAt,
+        model,
+        ...legacyTotalMax,
+      });
     }
 
     // 仅当超大文件真正发生截断时，用累计值与文件内已读记录之差补齐缺失部分

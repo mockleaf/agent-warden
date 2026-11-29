@@ -1,12 +1,11 @@
-import { SessionSummary } from '../../shared/types.js';
+import { SessionDailyBucket, SessionSummary } from '../../shared/types.js';
 import { CodexRawSession } from './CodexLogParser.js';
 import { FileScanHelper } from './FileScanHelper.js';
 import { PricingCalculator } from './PricingCalculator.js';
 import { RiskDetector, ToolCallSample } from './RiskDetector.js';
 
 /**
- * Codex 会话账单组装器：跨文件按 response_id / call_id 全局去重，
- * 解决分叉子文件整段复制父会话历史导致的重复计费与重复风险告警
+ * Codex 会话账单组装器：跨文件按 response_id / call_id 全局去重，并按每条记录自身时间戳拆分每日消耗
  */
 export class CodexSessionAssembler {
   private static readonly ACTIVE_WINDOW_MS = 15 * 60 * 1000;
@@ -30,6 +29,43 @@ export class CodexSessionAssembler {
       let cached = raw.truncationGap.cached;
       let output = raw.truncationGap.output;
       let reasoning = raw.truncationGap.reasoning;
+      let totalCostUsd = 0;
+      let totalSavedUsd = 0;
+      const bucketMap = new Map<string, SessionDailyBucket>();
+
+      const addBucket = (dateIso: string, usedModel: string, inp: number, cac: number, out: number) => {
+        if (inp + out <= 0) return;
+        const uncachedPart = Math.max(0, inp - cac);
+        const stepCost = PricingCalculator.calculateCost(usedModel, uncachedPart, cac, out);
+        totalCostUsd += stepCost.estimatedCostUsd;
+        totalSavedUsd += stepCost.cacheSavedUsd;
+
+        const dayKey = FileScanHelper.toLocalDateKey(dateIso) || FileScanHelper.toLocalDateKey(raw.updatedAt);
+        if (!dayKey) return;
+        const existing = bucketMap.get(dayKey);
+        if (existing) {
+          existing.tokens += inp + out;
+          existing.costUsd = Number((existing.costUsd + stepCost.estimatedCostUsd).toFixed(4));
+          existing.savedUsd = Number((existing.savedUsd + stepCost.cacheSavedUsd).toFixed(4));
+        } else {
+          bucketMap.set(dayKey, {
+            date: dayKey,
+            tokens: inp + out,
+            costUsd: stepCost.estimatedCostUsd,
+            savedUsd: stepCost.cacheSavedUsd,
+          });
+        }
+      };
+
+      if (raw.truncationGap.input + raw.truncationGap.output > 0) {
+        addBucket(
+          raw.startedAt,
+          raw.model,
+          raw.truncationGap.input,
+          raw.truncationGap.cached,
+          raw.truncationGap.output
+        );
+      }
 
       for (const u of raw.usages) {
         if (seenUsage.has(u.dedupKey)) continue;
@@ -38,6 +74,7 @@ export class CodexSessionAssembler {
         cached += u.cached;
         output += u.output;
         reasoning += u.reasoning;
+        addBucket(u.timestamp || raw.updatedAt, u.model || raw.model, u.input, u.cached, u.output);
       }
 
       const ownCalls: ToolCallSample[] = raw.toolCalls.filter((c) => {
@@ -47,9 +84,7 @@ export class CodexSessionAssembler {
         return true;
       });
 
-      // Codex 的 input_tokens 已包含 cached_input_tokens，计费时拆出未命中缓存部分
-      const uncached = Math.max(0, input - cached);
-      const costInfo = PricingCalculator.calculateCost(raw.model, uncached, cached, output);
+      const rateInfo = PricingCalculator.getRateForModel(raw.model);
       const projectName = FileScanHelper.extractProjectName(raw.projectPath);
 
       results.push({
@@ -69,10 +104,11 @@ export class CodexSessionAssembler {
         outputTokens: output,
         reasoningTokens: reasoning,
         totalTokens: input + output,
-        contextWindowLimit: raw.contextWindowLimit || costInfo.contextWindowLimit,
+        contextWindowLimit: raw.contextWindowLimit || rateInfo.contextWindow,
         peakContextTokens: raw.peakContextTokens,
-        estimatedCostUsd: costInfo.estimatedCostUsd,
-        cacheSavedUsd: costInfo.cacheSavedUsd,
+        estimatedCostUsd: Number(totalCostUsd.toFixed(4)),
+        cacheSavedUsd: Number(totalSavedUsd.toFixed(4)),
+        dailyBuckets: Array.from(bucketMap.values()),
         riskFindings: RiskDetector.analyzeSessionToolCalls(
           raw.sessionId,
           'codex',

@@ -44,7 +44,8 @@ export class HookRunner {
           : 'Bash';
     const sessionId =
       typeof parsed.session_id === 'string' ? parsed.session_id : 'cli-hook-session';
-    const rawInput = JSON.stringify(parsed.tool_input || parsed.input || parsed);
+    const rawCandidate = parsed.tool_input ?? parsed.input ?? parsed;
+    const rawInput = typeof rawCandidate === 'string' ? rawCandidate : JSON.stringify(rawCandidate);
     const targetPort = explicitPort ?? RuntimeSecurityHelper.readRuntimePort(4789);
 
     try {

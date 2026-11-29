@@ -1,4 +1,5 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, dialog, nativeImage, shell } = require('electron');
+const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -6,6 +7,7 @@ let mainWindow = null;
 let tray = null;
 let trayTimer = null;
 let serverInstance = null;
+let firewallInstance = null;
 let activePort = 4789;
 let isQuitting = false;
 
@@ -32,27 +34,39 @@ function buildShieldTrayIcon() {
 }
 
 /**
- * 启动内嵌本地守护后端（使用 pathToFileURL 兼容 Windows 盘符与 Unix 路径）
+ * 启动内嵌本地守护后端，并订阅防火墙事件以便后台驻留时毫秒级弹出审批窗口
  */
 async function bootEmbeddedServer() {
   const projectRoot = path.resolve(__dirname, '..');
-  const serverModulePath = path.join(projectRoot, 'dist-server', 'server', 'WardenServer.js');
+  const unpackedRoot = projectRoot.replace(`app.asar`, `app.asar.unpacked`);
+  const serverRoot = fs.existsSync(path.join(unpackedRoot, 'dist-server')) ? unpackedRoot : projectRoot;
+  const serverModulePath = path.join(serverRoot, 'dist-server', 'server', 'WardenServer.js');
+  const fwModulePath = path.join(serverRoot, 'dist-server', 'server', 'services', 'FirewallService.js');
+
   const { WardenServer } = await import(pathToFileURL(serverModulePath).href);
-  serverInstance = new WardenServer(projectRoot);
+  const { FirewallService } = await import(pathToFileURL(fwModulePath).href);
+
+  firewallInstance = new FirewallService();
+  serverInstance = new WardenServer(projectRoot, undefined, firewallInstance);
   activePort = await serverInstance.start(4789, true, true);
 }
 
 /**
- * 显示并聚焦主窗口（不存在时新建）
+ * 显示并聚焦主窗口（若用户已按 Cmd+W 关掉主窗口仅留菜单栏图标，则立即重建窗口并前置）
  */
 function showMainWindow() {
   if (!mainWindow) {
     createMainWindow();
-    return;
+  } else {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
   }
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
-  mainWindow.focus();
+  if (process.platform === 'darwin' && app.focus) {
+    app.focus({ steal: true });
+  }
+  if (mainWindow) {
+    mainWindow.focus();
+  }
 }
 
 /**
@@ -67,7 +81,7 @@ function createMainWindow() {
     title: 'Agent Warden',
     backgroundColor: '#090d16',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
-    trafficLightPosition: { x: 16, y: 16 },
+    trafficLightPosition: { x: 18, y: 22 },
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
@@ -75,7 +89,30 @@ function createMainWindow() {
     },
   });
 
-  mainWindow.loadURL(`http://127.0.0.1:${activePort}`);
+  const allowedOrigin = `http://127.0.0.1:${activePort}`;
+  mainWindow.loadURL(allowedOrigin);
+
+  // 严格按解析后的 URL.origin 比对跳转源，杜绝同前缀域名绕过（如 127.0.0.1:4789.evil.com）
+  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+    let isSameOrigin = false;
+    try {
+      isSameOrigin = new URL(navigationUrl).origin === allowedOrigin;
+    } catch {
+      isSameOrigin = false;
+    }
+
+    if (!isSameOrigin) {
+      event.preventDefault();
+      try {
+        const parsed = new URL(navigationUrl);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          shell.openExternal(navigationUrl);
+        }
+      } catch {
+        // 忽略非法 URL
+      }
+    }
+  });
 
   // 严格限制仅允许打开 http / https 外部网页链接，拦截未知协议调用
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -96,7 +133,7 @@ function createMainWindow() {
 }
 
 /**
- * 创建顶部菜单栏 / 系统托盘常驻小图标，实时展示累计估算花费与守护状态
+ * 创建顶部菜单栏 / 系统托盘常驻小图标，实时展示累计估算花费并在拦截发生时立即唤起窗口
  */
 function createMenuBarTray() {
   tray = new Tray(buildShieldTrayIcon());
@@ -132,17 +169,27 @@ function createMenuBarTray() {
       ]);
       tray.setContextMenu(contextMenu);
 
-      if (pendingCount > 0 && mainWindow) {
-        mainWindow.show();
-        mainWindow.focus();
+      if (pendingCount > 0) {
+        showMainWindow();
       }
     } catch {
       // 忽略启动初期瞬时请求错误
     }
   };
 
+  // 防火墙触发拦截或状态更新时立即响应（0ms 延迟唤起被关闭的窗口）
+  if (firewallInstance) {
+    firewallInstance.subscribe(() => {
+      const hasPending = firewallInstance.getInterceptEvents().some((e) => e.status === 'pending');
+      if (hasPending) {
+        showMainWindow();
+      }
+      void refreshTrayStats();
+    });
+  }
+
   void refreshTrayStats();
-  trayTimer = setInterval(refreshTrayStats, 5000);
+  trayTimer = setInterval(refreshTrayStats, 15000);
 }
 
 // 只允许运行一个桌面实例，重复打开时直接唤起已有窗口，避免多实例争抢端口与运行态文件
@@ -152,9 +199,18 @@ if (!app.requestSingleInstanceLock()) {
   app.on('second-instance', showMainWindow);
 
   app.whenReady().then(async () => {
-    await bootEmbeddedServer();
-    createMainWindow();
-    createMenuBarTray();
+    try {
+      await bootEmbeddedServer();
+      createMainWindow();
+      createMenuBarTray();
+    } catch (err) {
+      dialog.showErrorBox(
+        'Agent Warden 启动失败',
+        err && err.message ? err.message : String(err)
+      );
+      app.quit();
+      return;
+    }
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {

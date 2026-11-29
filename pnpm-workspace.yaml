@@ -3,3 +3,7 @@ allowBuilds:
   esbuild: true
   # 仅 Windows Squirrel 安装器使用，本项目打包用 NSIS，不需要执行它的安装脚本
   electron-winstaller: false
+
+overrides:
+  # 修复打包工具子依赖 minimatch 9.x/10.x 的 globparts 中危提示（不影响旧版 3.x/5.x CJS 默认导出）
+  minimatch@>=7.0.0 <11.0.1: '>=11.0.1'

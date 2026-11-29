@@ -163,41 +163,110 @@ export class FileScanHelper {
     if (!raw) {
       return fallback;
     }
-    const redacted = RiskDetector.redactSecrets(raw);
-    const singleLine = redacted.replace(/\s+/g, ' ').trim();
-    if (!singleLine) {
+    // 先在前 8KB 范围内合并连续空白并去首尾空格，防止前导大量空行在 180 字符脱敏截断时把标题截成 "..."
+    const compactHead = raw.slice(0, 8192).replace(/\s+/g, ' ').trim().slice(0, 500);
+    if (!compactHead) {
       return fallback;
     }
-    return singleLine.length > 72 ? `${singleLine.slice(0, 72)}...` : singleLine;
+    const redacted = RiskDetector.redactSecrets(compactHead).replace(/\s+/g, ' ').trim();
+    if (!redacted) {
+      return fallback;
+    }
+    return redacted.length > 72 ? `${redacted.slice(0, 72)}...` : redacted;
   }
 
   /**
-   * 从工具调用涉及的绝对路径反推所属项目根目录（排除隐藏配置目录与系统临时目录）
+   * 判断规范化后的路径是否为系统受管目录、临时目录或隐藏点目录（仅锚定具体系统路径，保留 /var/www、/opt/projects 等部署/开发目录）
+   */
+  private static isExcludedSystemOrHiddenPath(normalized: string, homeNormalized: string): boolean {
+    // 排除任意层级的隐藏目录或隐藏文件（如 .agents / .gemini / .codex / .nvm / .ssh）
+    if (/(?:^|\/)\.[^/]+(?:\/|$)/.test(normalized)) {
+      return true;
+    }
+    // Unix / macOS 根目录下的内核、配置与临时目录
+    if (/^\/(?:tmp|temp|etc|proc|sys|dev|Library|System)(?:\/|$)/i.test(normalized)) {
+      return true;
+    }
+    // /var 与 /private 仅排除系统临时、日志、缓存、运行时目录，放行 /var/www 等常见工程目录
+    if (
+      /^\/(?:private\/)?(?:tmp|etc)(?:\/|$)/i.test(normalized) ||
+      /^\/(?:private\/)?var\/(?:folders|tmp|log|run|db|cache|spool|vm|backups|mail|lib\/docker|lib\/containerd)(?:\/|$)/i.test(
+        normalized
+      )
+    ) {
+      return true;
+    }
+    // /opt 仅排除常见系统软件包管理器前缀，放行 /opt/<project> 等 Linux 业务代码目录
+    if (/^\/opt\/(?:homebrew|local|hostedtoolcache)(?:\/|$)/i.test(normalized)) {
+      return true;
+    }
+    // macOS 用户主目录下的 ~/Library 系统库目录（区分大小写或锚定 /Users/<user>/Library，不误伤业务路径下的 library）
+    if (
+      (homeNormalized && (normalized === `${homeNormalized}/Library` || normalized.startsWith(`${homeNormalized}/Library/`))) ||
+      /^\/Users\/[^/]+\/Library(?:\/|$)/.test(normalized)
+    ) {
+      return true;
+    }
+    // Windows 系统目录、盘符级临时目录与用户 AppData 目录
+    if (
+      /^[a-zA-Z]:\/(?:Windows|Temp|tmp|Program Files|Program Files \(x86\)|ProgramData)(?:\/|$)/i.test(normalized) ||
+      /^[a-zA-Z]:\/Users\/[^/]+\/AppData(?:\/|$)/i.test(normalized) ||
+      (homeNormalized && normalized.toLowerCase().startsWith(`${homeNormalized.toLowerCase()}/appdata/`))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 判断路径是否退到了磁盘根目录、挂载顶层目录或用户主目录本身，防止把家目录或 /var/www 顶层当成具体工程项目
+   */
+  private static isRootOrHomePath(posixPath: string, homeNormalized: string): boolean {
+    if (!posixPath || posixPath === '/' || /^[a-zA-Z]:$/.test(posixPath)) {
+      return true;
+    }
+    if (posixPath === homeNormalized || posixPath === path.posix.dirname(homeNormalized)) {
+      return true;
+    }
+    if (/^\/(?:Users|home)(?:\/[^/]+)?$/.test(posixPath) || /^\/(?:var|var\/www|opt|srv)$/i.test(posixPath)) {
+      return true;
+    }
+    if (/^[a-zA-Z]:\/Users(?:\/[^/]+)?$/i.test(posixPath)) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 从工具调用涉及的绝对路径反推所属项目根目录（同时兼容 Unix `/...` 与 Windows `C:\...` 路径，并排除隐藏/系统临时目录）
    */
   public static inferWorkspaceFromPath(candidatePath: string): string | null {
-    if (!candidatePath || !candidatePath.startsWith('/')) {
-      return null;
-    }
-    // 排除所有以点号开头的隐藏目录（如 .nvm / .gemini / .agents / .codex / .ssh）及系统临时/库目录
-    if (/(?:^|\/)\.[^\/]+(?:\/|$)|\/(tmp|var|private|Library|opt)\//.test(`${candidatePath}/`)) {
+    const isUnixAbs = Boolean(candidatePath && candidatePath.startsWith('/'));
+    const isWinAbs = Boolean(candidatePath && /^[a-zA-Z]:[\\/]/.test(candidatePath));
+    if (!isUnixAbs && !isWinAbs) {
       return null;
     }
 
-    const home = os.homedir();
-    let current = candidatePath.replace(/\/+$/, '');
+    const normalized = candidatePath.replace(/\\/g, '/').replace(/\/+$/, '');
+    const homeNormalized = os.homedir().replace(/\\/g, '/').replace(/\/+$/, '');
+    if (FileScanHelper.isExcludedSystemOrHiddenPath(normalized, homeNormalized)) {
+      return null;
+    }
+
+    let current = normalized;
     try {
-      if (fs.existsSync(current) && fs.statSync(current).isFile()) {
-        current = path.dirname(current);
-      } else if (path.extname(current)) {
-        current = path.dirname(current);
+      if (isUnixAbs && fs.existsSync(current) && fs.statSync(current).isFile()) {
+        current = path.posix.dirname(current);
+      } else if (path.posix.extname(current)) {
+        current = path.posix.dirname(current);
       }
     } catch {
-      if (path.extname(current)) {
-        current = path.dirname(current);
+      if (path.posix.extname(current)) {
+        current = path.posix.dirname(current);
       }
     }
 
-    if (!current || current === '/' || current === home) {
+    if (FileScanHelper.isRootOrHomePath(current, homeNormalized)) {
       return null;
     }
 
@@ -205,7 +274,7 @@ export class FileScanHelper {
     const markers = ['.git', 'package.json', 'pom.xml', 'go.mod', 'Cargo.toml', 'pyproject.toml'];
     let probe = current;
     for (let depth = 0; depth < 6; depth++) {
-      if (!probe || probe === '/' || probe === home || probe === path.dirname(home)) {
+      if (FileScanHelper.isRootOrHomePath(probe, homeNormalized)) {
         break;
       }
       try {
@@ -217,9 +286,17 @@ export class FileScanHelper {
       } catch {
         break;
       }
-      const parent = path.dirname(probe);
+      const parent = path.posix.dirname(probe);
       if (parent === probe) break;
       probe = parent;
+    }
+
+    // 磁盘上已不存在的历史目录（或跨系统路径）：仅当停留在明确的源码/构建/测试子目录时再向上退一层，保留 app 等常见工程名
+    if (/\/(?:src|lib|dist|build|test|tests|__tests__)$/i.test(current)) {
+      const parent = path.posix.dirname(current);
+      if (!FileScanHelper.isRootOrHomePath(parent, homeNormalized)) {
+        return parent;
+      }
     }
 
     return current;

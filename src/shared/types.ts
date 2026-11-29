@@ -36,6 +36,16 @@ export interface RiskFinding {
 }
 
 /**
+ * 单个会话内部按本地自然日拆分的消耗明细（解决跨多天长会话全部堆到最后一天的问题）
+ */
+export interface SessionDailyBucket {
+  date: string;
+  tokens: number;
+  costUsd: number;
+  savedUsd: number;
+}
+
+/**
  * 单个 AI 会话的标准化统计摘要
  */
 export interface SessionSummary {
@@ -61,6 +71,8 @@ export interface SessionSummary {
   estimatedCostUsd: number;
   /** 命中上下文缓存帮用户省下的等价花费（美元） */
   cacheSavedUsd: number;
+  /** 按每条用量自身时间戳拆分的每日消耗明细 */
+  dailyBuckets?: SessionDailyBucket[];
   riskFindings: RiskFinding[];
 }
 

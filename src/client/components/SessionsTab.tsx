@@ -12,6 +12,8 @@ import {
 
 interface SessionsTabProps {
   sessions: SessionSummary[];
+  /** 已索引的全部会话总数（当超过前端明细上限时展示完整分母） */
+  totalIndexedCount?: number;
   locale: Locale;
   /** 单次会话预算线（美元），估算花费超过它的会话会被标红 */
   budgetUsd: number;
@@ -22,7 +24,12 @@ const PAGE_SIZE = 20;
 /**
  * 会话行车记录仪列表：支持搜索筛选、分页、同类风险徽章合并计数 (×N)、超预算标红与双语单位
  */
-export const SessionsTab: React.FC<SessionsTabProps> = ({ sessions, locale, budgetUsd }) => {
+export const SessionsTab: React.FC<SessionsTabProps> = ({
+  sessions,
+  totalIndexedCount,
+  locale,
+  budgetUsd,
+}) => {
   const t = I18N[locale].sessions;
   const [query, setQuery] = useState('');
   const [providerFilter, setProviderFilter] = useState<'all' | AgentProvider>('all');
@@ -68,9 +75,13 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({ sessions, locale, budg
 
         <div className="flex items-center gap-3">
           <span className="metric-num text-xs text-slate-400">
-            {locale === 'zh'
-              ? `共 ${filtered.length} 条会话`
-              : `${filtered.length} ${filtered.length === 1 ? 'session' : 'sessions'}`}
+            {!query.trim() && providerFilter === 'all' && totalIndexedCount && totalIndexedCount > filtered.length
+              ? locale === 'zh'
+                ? `最近 ${filtered.length} / 共 ${totalIndexedCount} 条会话`
+                : `Latest ${filtered.length} of ${totalIndexedCount} sessions`
+              : locale === 'zh'
+                ? `共 ${filtered.length} 条会话`
+                : `${filtered.length} ${filtered.length === 1 ? 'session' : 'sessions'}`}
             {overBudgetCount > 0 && (
               <span className="ml-2 text-rose-300">
                 {locale === 'zh'
@@ -96,12 +107,12 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({ sessions, locale, budg
         <table className="w-full border-collapse text-left text-sm">
           <thead>
             <tr className="border-b border-white/10 text-xs uppercase tracking-wider text-slate-400">
-              <th className="whitespace-nowrap pb-3 pr-4">{t.colSession}</th>
-              <th className="whitespace-nowrap pb-3 px-3">{t.colProvider}</th>
-              <th className="whitespace-nowrap pb-3 px-3">{t.colContext}</th>
-              <th className="whitespace-nowrap pb-3 px-3">{t.colTokens}</th>
-              <th className="whitespace-nowrap pb-3 px-3">{t.colCost}</th>
-              <th className="whitespace-nowrap pb-3 pl-3">{t.colRisk}</th>
+              <th className="whitespace-nowrap pb-3 pr-3 xl:pr-4">{t.colSession}</th>
+              <th className="whitespace-nowrap pb-3 px-2.5 xl:px-3">{t.colProvider}</th>
+              <th className="whitespace-nowrap pb-3 px-2.5 xl:px-3">{t.colContext}</th>
+              <th className="whitespace-nowrap pb-3 px-2.5 xl:px-3">{t.colTokens}</th>
+              <th className="whitespace-nowrap pb-3 px-2.5 xl:px-3">{t.colCost}</th>
+              <th className="whitespace-nowrap pb-3 pl-2.5 xl:pl-3">{t.colRisk}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-white/5">
@@ -125,7 +136,7 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({ sessions, locale, budg
 
               return (
                 <tr key={`${s.provider}-${s.id}`} className="hover:bg-white/[0.02]">
-                  <td className="max-w-md py-3.5 pr-4">
+                  <td className="max-w-[220px] py-3.5 pr-3 lg:max-w-[260px] xl:max-w-[340px] xl:pr-4 2xl:max-w-md">
                     <div className="flex items-center gap-2">
                       {s.isActive && (
                         <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
@@ -139,14 +150,14 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({ sessions, locale, budg
                     </div>
                   </td>
 
-                  <td className="whitespace-nowrap py-3.5 px-3">
+                  <td className="whitespace-nowrap py-3.5 px-2.5 xl:px-3">
                     <span className={`rounded-md border px-2 py-0.5 text-xs ${provMeta.badgeClass}`}>
                       {provMeta.label}
                     </span>
                   </td>
 
-                  <td className="py-3.5 px-3">
-                    <div className="w-28">
+                  <td className="py-3.5 px-2.5 xl:px-3">
+                    <div className="w-24 xl:w-28">
                       <div className="metric-num mb-1 flex justify-between text-xs text-slate-300">
                         <span>{fillPct}%</span>
                         <span className="text-slate-500">{formatTokens(s.peakContextTokens)}</span>
@@ -166,12 +177,12 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({ sessions, locale, budg
                     </div>
                   </td>
 
-                  <td className="metric-num whitespace-nowrap py-3.5 px-3 text-xs text-slate-200">
+                  <td className="metric-num whitespace-nowrap py-3.5 px-2.5 text-xs text-slate-200 xl:px-3">
                     <div>{formatTokens(s.totalTokens)}</div>
                     <div className="text-slate-500">{callLabel}</div>
                   </td>
 
-                  <td className="metric-num whitespace-nowrap py-3.5 px-3 text-xs">
+                  <td className="metric-num whitespace-nowrap py-3.5 px-2.5 text-xs xl:px-3">
                     <div className="flex items-center gap-1.5">
                       <span className={s.estimatedCostUsd > budgetUsd ? 'font-semibold text-rose-300' : 'font-semibold text-white'}>
                         {formatUsd(s.estimatedCostUsd)}
@@ -185,7 +196,7 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({ sessions, locale, budg
                     <div className="text-emerald-400">-{formatUsd(s.cacheSavedUsd)}</div>
                   </td>
 
-                  <td className="whitespace-nowrap py-3.5 pl-3">
+                  <td className="whitespace-nowrap py-3.5 pl-2.5 xl:pl-3">
                     {groupedRisks.size === 0 ? (
                       <span className="rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-300">
                         {t.cleanBadge}

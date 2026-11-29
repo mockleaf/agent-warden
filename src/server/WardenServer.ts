@@ -15,6 +15,10 @@ const MIME_MAP: Record<string, string> = {
   '.json': 'application/json; charset=utf-8',
 };
 
+// 严格本机内容安全策略：禁止前端页面加载任何外网脚本、外联请求或被嵌入外部 iframe
+const STATIC_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
 /**
  * 本地守护服务宿主类：仅监听 127.0.0.1 回环网卡，同时承载 API 与构建后的前端静态界面
  */
@@ -34,22 +38,32 @@ export class WardenServer {
     this.apiController = new ApiController(scannerService, firewallService, projectRoot);
 
     this.server = http.createServer(async (req, res) => {
-      const secCheck = RuntimeSecurityHelper.validateRequest(req);
-      if (!secCheck.ok && !(req.url || '/').startsWith('/api/')) {
-        res.writeHead(secCheck.statusCode || 403, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end(secCheck.error || 'Forbidden');
-        return;
+      try {
+        const secCheck = RuntimeSecurityHelper.validateRequest(req);
+        if (!secCheck.ok && !(req.url || '/').startsWith('/api/')) {
+          res.writeHead(secCheck.statusCode || 403, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end(secCheck.error || 'Forbidden');
+          return;
+        }
+
+        const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+        const pathname = urlObj.pathname;
+
+        if (pathname.startsWith('/api/')) {
+          await this.apiController.handle(req, res, pathname);
+          return;
+        }
+
+        this.serveStaticUi(pathname, res, req.method || 'GET');
+      } catch {
+        // 顶层异常兜底保护：任何畸形请求或内部异常均不得击穿守护进程导致防护静默下线
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Internal server error' }));
+        } else {
+          res.end();
+        }
       }
-
-      const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
-      const pathname = urlObj.pathname;
-
-      if (pathname.startsWith('/api/')) {
-        await this.apiController.handle(req, res, pathname);
-        return;
-      }
-
-      this.serveStaticUi(pathname, res);
     });
   }
 
@@ -111,12 +125,22 @@ export class WardenServer {
     });
   }
 
-  public serveStaticUi(pathname: string, res: http.ServerResponse): void {
+  public serveStaticUi(pathname: string, res: http.ServerResponse, method = 'GET'): void {
+    if (method !== 'GET' && method !== 'HEAD') {
+      res.writeHead(405, {
+        Allow: 'GET, HEAD',
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end('Method Not Allowed');
+      return;
+    }
+
     let decodedPath = pathname;
     try {
       decodedPath = decodeURIComponent(pathname);
     } catch {
-      res.writeHead(400);
+      res.writeHead(400, { 'X-Content-Type-Options': 'nosniff' });
       res.end('Bad Request');
       return;
     }
@@ -126,7 +150,7 @@ export class WardenServer {
 
     // 严格追加 path.sep 分隔符校验，杜绝同前缀兄弟目录绕过（如 dist-ui-secret）
     if (safeTarget !== this.uiDistDir && !safeTarget.startsWith(this.uiDistDir + path.sep)) {
-      res.writeHead(403);
+      res.writeHead(403, { 'X-Content-Type-Options': 'nosniff' });
       res.end('Forbidden');
       return;
     }
@@ -137,13 +161,34 @@ export class WardenServer {
         : path.join(this.uiDistDir, 'index.html');
 
     if (!fs.existsSync(fileToRead)) {
-      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('Agent Warden API is running. Run `pnpm run build:ui` or open Vite dev server.');
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(method === 'HEAD' ? undefined : 'Agent Warden API is running. Run `pnpm run build:ui` or open Vite dev server.');
       return;
     }
 
     const ext = path.extname(fileToRead);
-    res.writeHead(200, { 'Content-Type': MIME_MAP[ext] || 'application/octet-stream' });
-    fs.createReadStream(fileToRead).pipe(res);
+    res.writeHead(200, {
+      'Content-Type': MIME_MAP[ext] || 'application/octet-stream',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': STATIC_CSP,
+    });
+    if (method === 'HEAD') {
+      res.end();
+      return;
+    }
+
+    const stream = fs.createReadStream(fileToRead);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Read Error');
+      } else {
+        res.destroy();
+      }
+    });
+    stream.pipe(res);
   }
 }

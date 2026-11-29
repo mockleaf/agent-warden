@@ -4,11 +4,15 @@
   "description": "Local flight recorder, token cost estimator & runaway-action firewall for AI coding agents (Claude Code, Codex, Antigravity).",
   "license": "MIT",
   "author": "mock",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yeyongjian1/agent-warden.git"
+  },
   "type": "module",
   "main": "electron/main.cjs",
   "packageManager": "pnpm@11.29.0",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13"
   },
   "bin": {
     "warden": "./dist-server/cli/warden.js"
@@ -25,7 +29,7 @@
   "scripts": {
     "dev": "concurrently -k -n SERVER,UI -c cyan,magenta \"tsx watch src/cli/warden.ts serve --no-open\" \"vite\"",
     "build:ui": "vite build",
-    "build:server": "tsc -p tsconfig.server.json && node -e \"import('node:fs').then(fs=>fs.chmodSync('dist-server/cli/warden.js',0o755))\"",
+    "build:server": "tsc -p tsconfig.server.json && node -e \"import('node:fs').then(fs=>{fs.chmodSync('dist-server/cli/warden.js',0o755);fs.writeFileSync('dist-server/package.json',JSON.stringify({type:'module'})+'\\n');})\"",
     "build": "pnpm run build:ui && pnpm run build:server",
     "start": "pnpm run build && node dist-server/cli/warden.js serve",
     "desktop": "pnpm run build && electron .",

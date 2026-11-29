@@ -14,15 +14,20 @@ export interface SecurityCheckResult {
  */
 export class RuntimeSecurityHelper {
   private static readonly ALLOWED_HOST_RE = /^(127\.0\.0\.1|localhost)(:\d+)?$/i;
-  private static readonly ALLOWED_ORIGIN_RE = /^(http:\/\/(127\.0\.0\.1|localhost)(:\d+)?|file:\/\/)/i;
+  private static readonly ALLOWED_ORIGIN_RE = /^(?:http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?|file:\/\/)$/i;
 
   /**
-   * 校验本地 HTTP 请求的 Host、Origin 与 Content-Type，防止外部恶意网页跨站篡改防火墙配置
+   * 校验本地 HTTP 请求的 Host、Origin、Sec-Fetch-Site 与 Content-Type，防止外部恶意网页跨站篡改防火墙配置
    */
   public static validateRequest(req: IncomingMessage): SecurityCheckResult {
-    const host = req.headers.host || '';
-    if (host && !RuntimeSecurityHelper.ALLOWED_HOST_RE.test(host)) {
-      return { ok: false, statusCode: 403, error: 'Forbidden Host header' };
+    const host = (req.headers.host || '').trim();
+    if (!host || !RuntimeSecurityHelper.ALLOWED_HOST_RE.test(host)) {
+      return { ok: false, statusCode: 403, error: 'Forbidden or missing Host header' };
+    }
+
+    const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (fetchSite === 'cross-site') {
+      return { ok: false, statusCode: 403, error: 'Cross-site request blocked by Agent Warden' };
     }
 
     const origin = req.headers.origin;

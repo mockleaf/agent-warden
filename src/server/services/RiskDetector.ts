@@ -38,9 +38,9 @@ export class RiskDetector {
   // 解析阶段保留的原始参数上限（死循环指纹在截断前已基于完整参数算好），避免超大补丁常驻内存
   private static readonly MAX_STORED_INPUT = 16_000;
 
-  // 常见敏感文件匹配正则（排除 .env.example / .env.sample / .env.template 模板文件）
+  // 常见敏感文件匹配正则（排除 .env.example / .env.sample / .env.template 模板文件，覆盖云凭证与管道/分号/括号边界）
   private static readonly SECRET_FILE_PATTERN =
-    /(^|[\/\\\s"'=])(\.env(\.(?!example|sample|template)[a-zA-Z0-9_-]+)?|id_rsa|id_ed25519|auth\.json|credentials\.json|\.npmrc|\.pypirc|[a-zA-Z0-9_-]+\.pem)($|[\s"'])/i;
+    /(?:(?:^|[\/\\\s"'=<:;|(`])(?:\.env(?:\.(?!example|sample|template)[a-zA-Z0-9_-]+)?|id_rsa|id_ed25519|id_ecdsa|auth\.json|credentials\.json|\.npmrc|\.pypirc|\.netrc|[a-zA-Z0-9_-]+\.pem)|(?:^|[\/\\\s"'~=<:;|(`])(?:\.aws[\/\\]credentials|\.kube[\/\\]config))(?:$|[\s"';|&<>)`])/i;
 
   // 终端命令执行类工具
   private static readonly SHELL_TOOL_RE =
@@ -48,7 +48,7 @@ export class RiskDetector {
 
   // 文件读写类工具
   private static readonly FILE_TOOL_RE =
-    /^(read|write|edit|multiedit|read_file|write_file|edit_file|view_file|replace_file_content|create_file)$/i;
+    /^(read|write|edit|multiedit|notebookedit|read_file|write_file|edit_file|view_file|replace_file_content|create_file)$/i;
 
   // Codex 代码模式：模型先写一段 JS，再在里面调用 tools.exec_command / tools.apply_patch 等工具
   private static readonly CODE_MODE_TOOL_RE = /^(exec|js|node_repl|mcp__node_repl__js)$/i;
@@ -77,56 +77,27 @@ export class RiskDetector {
   ];
   private static readonly CMD_KEYS = ['CommandLine', 'command', 'cmd'];
 
-  // 高危破坏性 Shell 或 SQL 命令正则（覆盖 rm -rf / rm -fr / rm -r -f 等任意参数顺序）
-  private static readonly DANGEROUS_CMD_PATTERNS: Array<{
-    pattern: RegExp;
-    labelZh: string;
-    labelEn: string;
-    severity: RiskSeverity;
-  }> = [
-    {
-      pattern: /\brm\s+(?=[^\n;|&]*(?:-[a-zA-Z]*r|--recursive))(?=[^\n;|&]*(?:-[a-zA-Z]*f|--force))[^\n;|&]+/i,
-      labelZh: '高危递归强制删除 (rm -rf / -fr)',
-      labelEn: 'Recursive force deletion (rm -rf / -fr)',
-      severity: 'critical',
-    },
-    {
-      pattern: /\bgit\s+reset\s+--hard\b/i,
-      labelZh: '强制丢弃未提交改动 (git reset --hard)',
-      labelEn: 'Hard reset discarding uncommitted work (git reset --hard)',
-      severity: 'high',
-    },
-    {
-      pattern: /\bgit\s+push\s+[^\n;|&]*(--force|-f)\b/i,
-      labelZh: '强制覆盖远程分支 (git push --force)',
-      labelEn: 'Force push overwriting remote history (git push --force)',
-      severity: 'critical',
-    },
-    {
-      pattern: /\b(drop\s+table|drop\s+database|truncate\s+table)\b/i,
-      labelZh: '高危删表/清库语句 (DROP/TRUNCATE)',
-      labelEn: 'Destructive SQL statement (DROP/TRUNCATE)',
-      severity: 'critical',
-    },
-    {
-      pattern: /\bchmod\s+-R\s+777\b/i,
-      labelZh: '全开放权限变更 (chmod -R 777)',
-      labelEn: 'World-writable permission change (chmod -R 777)',
-      severity: 'high',
-    },
-    {
-      pattern: /\bmkfs(\.[a-z0-9]+)?\b|\bdd\s+if=/i,
-      labelZh: '底层磁盘格式化/覆写指令',
-      labelEn: 'Low-level disk format/overwrite command',
-      severity: 'critical',
-    },
-  ];
+  // 线性时间 SQL 删表清库匹配（无嵌套量词，零回溯风险）
+  private static readonly DESTRUCTIVE_SQL_RE = /\b(?:drop\s+table|drop\s+database|truncate\s+table)\b/i;
+
+  // 不影响工具实际行为的说明性/超时字段：计算死循环指纹时剔除，避免 Claude/Antigravity 每次换一句描述就漏判死循环
+  private static readonly NON_SEMANTIC_META_KEYS = new Set([
+    'description',
+    'toolSummary',
+    'explanation',
+    'justification',
+    'timeout',
+    'timeout_ms',
+    'yield_time_ms',
+    'WaitMsBeforeAsync',
+    'NotificationTimeoutSeconds',
+  ]);
 
   /**
    * 统一构造工具调用样本：先基于完整参数算好死循环指纹，再截断存储的原始参数
    */
   public static toSample(toolName: string, rawInput: string, timestamp: string, callId?: string): ToolCallSample {
-    const safeRaw = rawInput || '';
+    const safeRaw = typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput ?? '');
     return {
       toolName,
       timestamp,
@@ -137,25 +108,52 @@ export class RiskDetector {
   }
 
   /**
-   * 死循环指纹：工具名 + 完整参数的哈希。编辑同一文件但内容不同会得到不同指纹，不会被误判为重复调用。
-   * 轮询等待类、纯对话类工具返回 null（不参与检测）。
+   * 死循环指纹：保留全部实质性操作参数（命令、路径、新旧编辑内容等），仅剔除每次随机变化的自然语言描述与超时字段。
+   * 这样同一条失败命令换不同 description 重试仍能命中熔断，而同一文件修改不同内容不会误报。
    */
   public static buildLoopFingerprint(toolName: string, rawInput: string): string | null {
     if (RiskDetector.POLLING_TOOL_RE.test(toolName) || RiskDetector.IGNORED_TOOL_RE.test(toolName)) {
       return null;
     }
-    const normalized = (rawInput || '').replace(/\s+/g, ' ').trim();
-    if (!normalized) {
+    const safeRaw = typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput ?? '');
+    const canonical = RiskDetector.canonicalizeArgsForLoop(safeRaw);
+    if (!canonical) {
       return null;
     }
-    return `${toolName}::${crypto.createHash('sha1').update(normalized).digest('hex')}`;
+    return `${toolName}::${crypto.createHash('sha1').update(canonical).digest('hex')}`;
+  }
+
+  private static canonicalizeArgsForLoop(rawInput: string): string {
+    const trimmed = rawInput.trim();
+    if (!trimmed) {
+      return '';
+    }
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const filtered: Record<string, unknown> = {};
+          for (const key of Object.keys(parsed).sort()) {
+            if (RiskDetector.NON_SEMANTIC_META_KEYS.has(key)) continue;
+            const val = parsed[key];
+            filtered[key] = typeof val === 'string' ? val.replace(/\s+/g, ' ').trim() : val;
+          }
+          const serialized = JSON.stringify(filtered);
+          return serialized === '{}' ? '' : serialized;
+        }
+      } catch {
+        // 非标准 JSON 时回退到空白归一化文本
+      }
+    }
+    return trimmed.replace(/\s+/g, ' ').trim();
   }
 
   /**
    * 按工具类型提取需要安检的命令与路径
    */
   public static extractInspectableTargets(toolName: string, rawInput: string): InspectableTargets {
-    const trimmed = (rawInput || '').trim();
+    const safeRaw = typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput ?? '');
+    const trimmed = safeRaw.trim();
     if (!trimmed || RiskDetector.IGNORED_TOOL_RE.test(toolName)) {
       return { commands: [], paths: [] };
     }
@@ -184,8 +182,8 @@ export class RiskDetector {
         if (isShell) {
           return { commands: RiskDetector.pickStrings(obj, RiskDetector.CMD_KEYS, true).slice(0, 1), paths: [] };
         }
-        // 文件工具和其他工具：只看明确的路径字段，不扫描写入内容、任务描述等自由文本
-        return { commands: [], paths: RiskDetector.pickStrings(obj, RiskDetector.PATH_KEYS, false) };
+        // 文件工具和其他工具：提取顶层及批量编辑数组（如 MultiEdit edits[]）中的路径字段，不扫描代码正文
+        return { commands: [], paths: RiskDetector.pickFilePaths(obj) };
       } catch {
         // 非标准 JSON 时按纯文本处理
       }
@@ -204,8 +202,9 @@ export class RiskDetector {
    * 生成用于界面展示的简短目标描述（优先命令，其次路径）
    */
   public static describeTarget(toolName: string, rawInput: string): string {
-    const { commands, paths } = RiskDetector.extractInspectableTargets(toolName, rawInput);
-    return commands[0] || paths[0] || (rawInput || '').trim().slice(0, 180);
+    const safeRaw = typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput ?? '');
+    const { commands, paths } = RiskDetector.extractInspectableTargets(toolName, safeRaw);
+    return commands[0] || paths[0] || safeRaw.trim().slice(0, 180);
   }
 
   /**
@@ -247,17 +246,16 @@ export class RiskDetector {
     const { commands, paths } = RiskDetector.extractInspectableTargets(toolName, rawInput);
 
     for (const cmd of commands) {
-      for (const rule of RiskDetector.DANGEROUS_CMD_PATTERNS) {
-        if (rule.pattern.test(cmd)) {
-          return {
-            category: 'dangerous_command',
-            severity: rule.severity,
-            summary: `检测到${rule.labelZh}`,
-            summaryEn: `Detected ${rule.labelEn}`,
-            redactedTarget: RiskDetector.redactSecrets(cmd),
-            estimatedSavedUsd: 2.5,
-          };
-        }
+      const matchedCmd = RiskDetector.detectDangerousCommand(cmd, 0);
+      if (matchedCmd) {
+        return {
+          category: 'dangerous_command',
+          severity: matchedCmd.severity,
+          summary: `检测到${matchedCmd.labelZh}`,
+          summaryEn: `Detected ${matchedCmd.labelEn}`,
+          redactedTarget: RiskDetector.redactSecrets(cmd),
+          estimatedSavedUsd: 2.5,
+        };
       }
     }
 
@@ -347,6 +345,326 @@ export class RiskDetector {
     }
 
     return findings;
+  }
+
+  /**
+   * 线性时间 O(N) 高危命令分词检测器：零正则回溯风险，兼容分号/管道/子括号/bash -lc 及任意参数顺序，不误伤文件名与提交说明
+   */
+  private static detectDangerousCommand(
+    rawCmd: string,
+    depth: number
+  ): { labelZh: string; labelEn: string; severity: RiskSeverity } | null {
+    if (!rawCmd || depth > 3) {
+      return null;
+    }
+
+    const { subcommands, embeddedScripts } = RiskDetector.tokenizeShellSubcommands(rawCmd);
+    for (const rawTokens of subcommands) {
+      const tokens = RiskDetector.stripCommandWrappers(rawTokens);
+      if (tokens.length === 0) continue;
+
+      const exe = tokens[0].replace(/^.*[\\/]/, '').toLowerCase();
+      const args = tokens.slice(1);
+
+      // 递归解包 bash/sh/zsh -c / -lc 内嵌脚本
+      if (exe === 'bash' || exe === 'sh' || exe === 'zsh' || exe === 'dash' || exe === 'ksh') {
+        for (let i = 0; i < args.length; i++) {
+          const tok = args[i];
+          if ((tok === '--command' || (/^-[a-zA-Z]+$/.test(tok) && tok.includes('c'))) && i + 1 < args.length) {
+            const directHit = RiskDetector.detectDangerousCommand(args[i + 1], depth + 1);
+            if (directHit) return directHit;
+            if (args.length > i + 2) {
+              const joinedHit = RiskDetector.detectDangerousCommand(args.slice(i + 1).join(' '), depth + 1);
+              if (joinedHit) return joinedHit;
+            }
+            break;
+          }
+        }
+        continue;
+      }
+
+      if (exe === 'rm') {
+        let hasR = false;
+        let hasF = false;
+        for (const tok of args) {
+          if (tok === '--') break;
+          if (tok === '--recursive') hasR = true;
+          else if (tok === '--force') hasF = true;
+          else if (/^-[a-zA-Z]+$/.test(tok)) {
+            if (/[rR]/.test(tok)) hasR = true;
+            if (/[fF]/.test(tok)) hasF = true;
+          }
+        }
+        if (hasR && hasF) {
+          return {
+            labelZh: '高危递归强制删除 (rm -rf / -fr)',
+            labelEn: 'Recursive force deletion (rm -rf / -fr)',
+            severity: 'critical',
+          };
+        }
+      } else if (exe === 'git') {
+        // 线性跳过 git 全局选项（如 -C <dir> / -c <k=v> / --no-pager），零回溯定位子命令
+        let idx = 0;
+        while (idx < args.length && args[idx].startsWith('-')) {
+          const flag = args[idx];
+          if (
+            flag === '-C' ||
+            flag === '-c' ||
+            flag === '--git-dir' ||
+            flag === '--work-tree' ||
+            flag === '--namespace' ||
+            flag === '--config-env'
+          ) {
+            idx += 2;
+          } else {
+            idx += 1;
+          }
+        }
+        const sub = (args[idx] || '').toLowerCase();
+        const subArgs = args.slice(idx + 1);
+        if (sub === 'reset') {
+          for (const tok of subArgs) {
+            if (tok === '--') break;
+            if (tok.toLowerCase() === '--hard') {
+              return {
+                labelZh: '强制丢弃未提交改动 (git reset --hard)',
+                labelEn: 'Hard reset discarding uncommitted work (git reset --hard)',
+                severity: 'high',
+              };
+            }
+          }
+        } else if (sub === 'push') {
+          for (const tok of subArgs) {
+            if (tok === '--') break;
+            const isForceFlag = tok.toLowerCase() === '--force' || (/^-[a-zA-Z]+$/.test(tok) && /[fF]/.test(tok));
+            // Git refspec 前缀 '+'（如 +main 或 +HEAD:main）等同于 --force 强制覆盖远程分支
+            const isPlusRefspec = !tok.startsWith('-') && tok.startsWith('+') && tok.length > 1;
+            if (isForceFlag || isPlusRefspec) {
+              return {
+                labelZh: '强制覆盖远程分支 (git push --force)',
+                labelEn: 'Force push overwriting remote history (git push --force)',
+                severity: 'critical',
+              };
+            }
+          }
+        }
+      } else if (exe === 'find') {
+        for (let i = 0; i < args.length; i++) {
+          const flag = args[i];
+          if (flag === '-exec' || flag === '-execdir' || flag === '-ok' || flag === '-okdir') {
+            const execTokens: string[] = [];
+            for (let j = i + 1; j < args.length && args[j] !== ';' && args[j] !== '+'; j++) {
+              execTokens.push(args[j]);
+            }
+            if (execTokens.length > 0) {
+              const execHit = RiskDetector.detectDangerousCommand(execTokens.join(' '), depth + 1);
+              if (execHit) return execHit;
+            }
+          }
+        }
+      } else if (exe === 'chmod') {
+        let hasR = false;
+        let has777 = false;
+        for (const tok of args) {
+          if (tok === '--') break;
+          if (tok === '--recursive' || (/^-[a-zA-Z]+$/.test(tok) && tok.includes('R'))) {
+            hasR = true;
+          } else if (tok === '777' || tok === '0777' || tok === 'a=rwx') {
+            has777 = true;
+          }
+        }
+        if (hasR && has777) {
+          return {
+            labelZh: '全开放权限变更 (chmod -R 777)',
+            labelEn: 'World-writable permission change (chmod -R 777)',
+            severity: 'high',
+          };
+        }
+      } else if (exe.startsWith('mkfs') || (exe === 'dd' && args.some((a) => /^if=/i.test(a)))) {
+        return {
+          labelZh: '底层磁盘格式化/覆写指令',
+          labelEn: 'Low-level disk format/overwrite command',
+          severity: 'critical',
+        };
+      }
+    }
+
+    for (const embedded of embeddedScripts) {
+      const embeddedHit = RiskDetector.detectDangerousCommand(embedded, depth + 1);
+      if (embeddedHit) return embeddedHit;
+    }
+
+    // 兜底检查直接传入或通过数据库客户端 -e / -c 执行的删表清库 SQL（排除 git commit -m 说明文字）
+    const firstExe = subcommands[0]?.[0]?.replace(/^.*[\\/]/, '').toLowerCase() || '';
+    const isGitCommit = firstExe === 'git' && subcommands.length === 1 && subcommands[0].includes('commit');
+    if (!isGitCommit && RiskDetector.DESTRUCTIVE_SQL_RE.test(rawCmd)) {
+      return {
+        labelZh: '高危删表/清库语句 (DROP/TRUNCATE)',
+        labelEn: 'Destructive SQL statement (DROP/TRUNCATE)',
+        severity: 'critical',
+      };
+    }
+
+    return null;
+  }
+
+  /**
+   * 单遍线性扫描拆分 Shell 子命令与参数（识别单双引号转义、双引号内命令替换 $(...) / `...`，并按 ; | & 换行与括号切分子命令）
+   */
+  private static tokenizeShellSubcommands(script: string): { subcommands: string[][]; embeddedScripts: string[] } {
+    const subcommands: string[][] = [];
+    const embeddedScripts: string[] = [];
+    let tokens: string[] = [];
+    let current = '';
+    let quote: '"' | "'" | null = null;
+
+    const flushToken = () => {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = '';
+      }
+    };
+    const flushSubcommand = () => {
+      flushToken();
+      if (tokens.length > 0) {
+        subcommands.push(tokens);
+        tokens = [];
+      }
+    };
+
+    for (let i = 0; i < script.length; i++) {
+      const ch = script[i];
+      if (quote === "'") {
+        if (ch === "'") quote = null;
+        else current += ch;
+      } else if (quote === '"') {
+        if (ch === '\\' && i + 1 < script.length) {
+          current += script[++i];
+        } else if (ch === '"') {
+          quote = null;
+        } else if (ch === '$' && script[i + 1] === '(') {
+          let pDepth = 1;
+          let j = i + 2;
+          while (j < script.length && pDepth > 0) {
+            if (script[j] === '\\' && j + 1 < script.length) {
+              j += 2;
+              continue;
+            }
+            if (script[j] === '(') pDepth += 1;
+            else if (script[j] === ')') pDepth -= 1;
+            j += 1;
+          }
+          embeddedScripts.push(script.slice(i + 2, pDepth === 0 ? j - 1 : j));
+          i = j - 1;
+        } else if (ch === '`') {
+          let j = i + 1;
+          while (j < script.length && script[j] !== '`') {
+            if (script[j] === '\\' && j + 1 < script.length) {
+              j += 2;
+              continue;
+            }
+            j += 1;
+          }
+          embeddedScripts.push(script.slice(i + 1, j));
+          i = j;
+        } else {
+          current += ch;
+        }
+      } else {
+        if (ch === '\\' && i + 1 < script.length) {
+          current += script[++i];
+        } else if (ch === "'" || ch === '"') {
+          quote = ch;
+        } else if (
+          ch === ';' ||
+          ch === '|' ||
+          ch === '&' ||
+          ch === '\n' ||
+          ch === '\r' ||
+          ch === '(' ||
+          ch === ')' ||
+          ch === '`'
+        ) {
+          flushSubcommand();
+        } else if (ch === ' ' || ch === '\t') {
+          flushToken();
+        } else {
+          current += ch;
+        }
+      }
+    }
+    flushSubcommand();
+    return { subcommands, embeddedScripts };
+  }
+
+  /**
+   * 剥离常见命令前缀包装器（如 VAR=1、sudo、xargs、env、nohup、command），定位实际执行的目标程序
+   */
+  private static stripCommandWrappers(tokens: string[]): string[] {
+    let i = 0;
+    while (i < tokens.length) {
+      const t = tokens[i];
+      if (/^[a-zA-Z_][a-zA-Z0-9_]*=/.test(t)) {
+        i += 1;
+        continue;
+      }
+      const base = t.replace(/^.*[\\/]/, '').toLowerCase();
+      if (base === 'sudo') {
+        i += 1;
+        while (i < tokens.length && tokens[i].startsWith('-')) {
+          const f = tokens[i];
+          i += f === '-u' || f === '-g' || f === '-C' || f === '-D' || f === '-h' || f === '-p' ? 2 : 1;
+        }
+        continue;
+      }
+      if (base === 'xargs') {
+        i += 1;
+        while (i < tokens.length && tokens[i].startsWith('-')) {
+          const f = tokens[i];
+          i +=
+            f === '-I' ||
+            f === '-J' ||
+            f === '-L' ||
+            f === '-n' ||
+            f === '-P' ||
+            f === '-s' ||
+            f === '-d' ||
+            f === '-a' ||
+            f === '-E'
+              ? 2
+              : 1;
+        }
+        continue;
+      }
+      if (base === 'env' || base === 'nohup' || base === 'command' || base === 'time') {
+        i += 1;
+        while (i < tokens.length && (tokens[i].startsWith('-') || /^[a-zA-Z_][a-zA-Z0-9_]*=/.test(tokens[i]))) {
+          i += 1;
+        }
+        continue;
+      }
+      break;
+    }
+    return tokens.slice(i);
+  }
+
+  /**
+   * 提取文件操作目标路径（同时兼容单文件顶层字段与 MultiEdit 等批量数组字段）
+   */
+  private static pickFilePaths(obj: Record<string, unknown>): string[] {
+    const results = RiskDetector.pickStrings(obj, RiskDetector.PATH_KEYS, false);
+    for (const batchKey of ['edits', 'changes', 'files', 'operations']) {
+      const list = obj[batchKey];
+      if (!Array.isArray(list)) continue;
+      for (const item of list.slice(0, 50)) {
+        if (typeof item === 'string' && item.trim()) {
+          results.push(item);
+        } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+          results.push(...RiskDetector.pickStrings(item as Record<string, unknown>, RiskDetector.PATH_KEYS, false));
+        }
+      }
+    }
+    return results;
   }
 
   /**

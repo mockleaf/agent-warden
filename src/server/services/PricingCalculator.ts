@@ -25,11 +25,17 @@ export interface PricingOverrideRule extends ModelRate {
  * 内置单价只是粗略估算值，用户可在 ~/.agent-warden/pricing.json 中按模型覆盖。
  */
 export class PricingCalculator {
+  private static readonly CACHE_TTL_MS = 2_000;
   private static configDir = path.join(os.homedir(), '.agent-warden');
-  private static overrideCache: { mtimeMs: number; rules: PricingOverrideRule[] } | null = null;
+  private static overrideCache: {
+    checkedAtMs: number;
+    mtimeMs: number | null;
+    size: number;
+    rules: PricingOverrideRule[];
+  } | null = null;
 
   /**
-   * 切换自定义单价配置目录（主要用于测试隔离）
+   * 切换自定义单价配置目录（主要用于测试隔离，切换时立即清空缓存）
    */
   public static setConfigDir(dir: string): void {
     PricingCalculator.configDir = dir;
@@ -37,17 +43,43 @@ export class PricingCalculator {
   }
 
   /**
-   * 读取 pricing.json 中的自定义单价规则（按文件修改时间缓存，格式非法的规则会被忽略）
+   * 主动检查一次 pricing.json 最新状态并返回单价版本标识（供快照扫描入口调用：改价立即生效，且快照内部复用缓存不重复查盘）
+   */
+  public static refreshOverrides(): string {
+    if (PricingCalculator.overrideCache) {
+      PricingCalculator.overrideCache.checkedAtMs = 0;
+    }
+    PricingCalculator.loadOverrideRules();
+    const cache = PricingCalculator.overrideCache;
+    const tag = cache && cache.mtimeMs !== null ? `${cache.mtimeMs}:${cache.size}` : 'default';
+    return `${PricingCalculator.configDir}:${tag}`;
+  }
+
+  /**
+   * 读取 pricing.json 中的自定义单价规则（带 2 秒短时缓存与修改时间校验，避免批量折算账单时重复访问磁盘）
    */
   public static loadOverrideRules(): PricingOverrideRule[] {
+    const now = Date.now();
+    if (
+      PricingCalculator.overrideCache &&
+      now - PricingCalculator.overrideCache.checkedAtMs < PricingCalculator.CACHE_TTL_MS
+    ) {
+      return PricingCalculator.overrideCache.rules;
+    }
+
     const filePath = path.join(PricingCalculator.configDir, 'pricing.json');
     try {
-      if (!fs.existsSync(filePath)) {
-        PricingCalculator.overrideCache = null;
+      const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+      if (!stat) {
+        PricingCalculator.overrideCache = { checkedAtMs: now, mtimeMs: null, size: 0, rules: [] };
         return [];
       }
-      const mtimeMs = fs.statSync(filePath).mtimeMs;
-      if (PricingCalculator.overrideCache && PricingCalculator.overrideCache.mtimeMs === mtimeMs) {
+      if (
+        PricingCalculator.overrideCache &&
+        PricingCalculator.overrideCache.mtimeMs === stat.mtimeMs &&
+        PricingCalculator.overrideCache.size === stat.size
+      ) {
+        PricingCalculator.overrideCache.checkedAtMs = now;
         return PricingCalculator.overrideCache.rules;
       }
 
@@ -73,9 +105,10 @@ export class PricingCalculator {
           }
         }
       }
-      PricingCalculator.overrideCache = { mtimeMs, rules };
+      PricingCalculator.overrideCache = { checkedAtMs: now, mtimeMs: stat.mtimeMs, size: stat.size, rules };
       return rules;
     } catch {
+      PricingCalculator.overrideCache = { checkedAtMs: now, mtimeMs: null, size: 0, rules: [] };
       return [];
     }
   }

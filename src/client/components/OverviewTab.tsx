@@ -183,21 +183,22 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                   key={provKey}
                   className="rounded-xl border border-white/5 bg-slate-900/60 p-4"
                 >
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className={`rounded-md border px-2 py-0.5 text-xs font-medium ${meta.badgeClass}`}>
                       {t.providers[provKey]}
                     </span>
-                    <span className="metric-num text-sm font-bold text-white">
-                      {formatUsd(info.costUsd)}
-                    </span>
+                    <div className="metric-num flex items-baseline gap-1.5">
+                      <span className="text-sm font-bold text-white">{formatUsd(info.costUsd)}</span>
+                      <span className="text-[11px] text-slate-400">({pct}%)</span>
+                    </div>
                   </div>
-                  <div className="metric-num mt-2 flex items-center justify-between text-xs text-slate-400">
-                    <span>
+                  <div className="metric-num mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs text-slate-400">
+                    <span className="whitespace-nowrap">
                       {formatCountNoun(info.sessions, '次会话', 'session', 'sessions', locale)} ·{' '}
                       {formatTokens(info.tokens)} tok
                     </span>
-                    <span className="text-emerald-400">
-                      {t.projects.saved} {formatUsd(info.savedUsd)} ({pct}%)
+                    <span className="whitespace-nowrap text-emerald-400">
+                      {t.projects.saved} {formatUsd(info.savedUsd)}
                     </span>
                   </div>
                 </div>
@@ -210,7 +211,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
       {/* 底部：连续 14 天双柱状趋势图（带刻度线与悬浮数值气泡） */}
       {dailyTrend.length > 0 && (
         <div className="rounded-2xl border border-white/10 bg-[#0f1624] p-6">
-          <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
+          <div className="mb-8 flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-base font-semibold text-white">{t.trend.title}</h2>
             <div className="flex items-center gap-4 text-xs text-slate-400">
               <span className="flex items-center gap-1.5">
@@ -224,7 +225,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
             </div>
           </div>
 
-          <div className="flex gap-3">
+          <div className="flex gap-3 pt-3">
             {/* Y 轴参考刻度 */}
             <div className="metric-num hidden h-40 flex-col justify-between pb-6 text-right text-[11px] text-slate-500 sm:flex">
               <span>{formatUsd(maxDayVal)}</span>
@@ -241,15 +242,24 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
               </div>
 
               <div className="relative grid h-40 grid-cols-7 items-end gap-2 sm:grid-cols-14">
-                {dailyTrend.map((pt) => {
+                {dailyTrend.map((pt, idx) => {
                   const hasActivity = pt.costUsd > 0 || pt.savedUsd > 0;
                   const costH = pt.costUsd > 0 ? Math.max(5, Math.round((pt.costUsd / maxDayVal) * 128)) : 2;
                   const savedH = pt.savedUsd > 0 ? Math.max(5, Math.round((pt.savedUsd / maxDayVal) * 128)) : 2;
+                  // 边缘柱子向内对齐，避免悬浮气泡超出卡片左右边界
+                  const tooltipPosClass =
+                    idx <= 1
+                      ? 'left-0'
+                      : idx >= dailyTrend.length - 2
+                        ? 'right-0'
+                        : 'left-1/2 -translate-x-1/2';
 
                   return (
                     <div key={pt.date} className="group relative flex flex-col items-center gap-2">
                       {hasActivity && (
-                        <div className="pointer-events-none invisible absolute -top-12 z-20 whitespace-nowrap rounded-lg border border-white/15 bg-slate-950/95 px-2.5 py-1 text-[11px] shadow-xl group-hover:visible">
+                        <div
+                          className={`pointer-events-none invisible absolute -top-11 z-20 whitespace-nowrap rounded-lg border border-white/15 bg-slate-950/95 px-2.5 py-1 text-[11px] shadow-xl group-hover:visible ${tooltipPosClass}`}
+                        >
                           <div className="metric-num text-sky-300">
                             {t.trend.spend}: {formatUsd(pt.costUsd)}
                           </div>

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SessionSummary } from '../../shared/types.js';
+import { SessionDailyBucket, SessionSummary } from '../../shared/types.js';
 import { FileScanHelper } from './FileScanHelper.js';
 import { PricingCalculator } from './PricingCalculator.js';
 import { RiskDetector, ToolCallSample } from './RiskDetector.js';
@@ -14,6 +14,43 @@ export class AntigravityLogParser {
 
   constructor(brainRoot = path.join(os.homedir(), '.gemini', 'antigravity', 'brain')) {
     this.brainRoot = brainRoot;
+  }
+
+  /**
+   * 还原 Antigravity 压缩日志中二次 JSON 序列化的参数字段（例如 '"\/Users\/a\/b.ts"' 还原为 '/Users/a/b.ts'）
+   */
+  private static unwrapToolArgs(rawArgs: unknown): Record<string, unknown> {
+    let base: unknown = rawArgs;
+    if (typeof base === 'string') {
+      try {
+        base = JSON.parse(base);
+      } catch {
+        return {};
+      }
+    }
+    if (!base || typeof base !== 'object' || Array.isArray(base)) {
+      return {};
+    }
+    const unwrapped: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(base as Record<string, unknown>)) {
+      if (typeof val === 'string') {
+        const trimmed = val.trim();
+        if (
+          (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+          (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+          (trimmed.startsWith('[') && trimmed.endsWith(']'))
+        ) {
+          try {
+            unwrapped[key] = JSON.parse(trimmed);
+            continue;
+          } catch {
+            // 非合法 JSON 字面量时保留原值
+          }
+        }
+      }
+      unwrapped[key] = val;
+    }
+    return unwrapped;
   }
 
   /**
@@ -64,7 +101,10 @@ export class AntigravityLogParser {
     let cachedInput = 0;
     let outputTokens = 0;
     let peakContextTokens = 0;
+    let totalCostUsd = 0;
+    let totalSavedUsd = 0;
 
+    const bucketMap = new Map<string, SessionDailyBucket>();
     const toolCalls: ToolCallSample[] = [];
 
     for (const row of rows) {
@@ -99,6 +139,28 @@ export class AntigravityLogParser {
         outputTokens += out;
         peakContextTokens = Math.max(peakContextTokens, inp + cacheRead);
 
+        // 按单步真实使用的模型与时间戳计费分天（支持同一对话中途切换模型）
+        const stepCost = PricingCalculator.calculateCost(model, inp, cacheRead, out);
+        totalCostUsd += stepCost.estimatedCostUsd;
+        totalSavedUsd += stepCost.cacheSavedUsd;
+
+        const dayKey = FileScanHelper.toLocalDateKey(ts);
+        if (dayKey && inp + cacheRead + out > 0) {
+          const existing = bucketMap.get(dayKey);
+          if (existing) {
+            existing.tokens += inp + cacheRead + out;
+            existing.costUsd = Number((existing.costUsd + stepCost.estimatedCostUsd).toFixed(4));
+            existing.savedUsd = Number((existing.savedUsd + stepCost.cacheSavedUsd).toFixed(4));
+          } else {
+            bucketMap.set(dayKey, {
+              date: dayKey,
+              tokens: inp + cacheRead + out,
+              costUsd: stepCost.estimatedCostUsd,
+              savedUsd: stepCost.cacheSavedUsd,
+            });
+          }
+        }
+
         if (Array.isArray(row.tool_calls)) {
           for (const tc of row.tool_calls as Array<Record<string, unknown>>) {
             const toolName =
@@ -107,20 +169,27 @@ export class AntigravityLogParser {
                 : typeof tc.tool_name === 'string'
                   ? tc.tool_name
                   : 'tool';
-            const argObj = (tc.arguments || tc.args || tc.input || {}) as Record<string, unknown>;
+            const argObj = AntigravityLogParser.unwrapToolArgs(tc.arguments || tc.args || tc.input);
 
-            // 当压缩日志未包含系统工作区头部时，从工具调用路径或 cd 命令中智能反推业务工程根目录
-            if (projectPath === 'Antigravity Workspace' && argObj && typeof argObj === 'object') {
+            // 当压缩日志未包含系统工作区头部时，从解包后的工具路径参数或 cd 命令中反推真实工程根目录
+            if (projectPath === 'Antigravity Workspace') {
               const directPath =
                 (typeof argObj.Path === 'string' && argObj.Path) ||
+                (typeof argObj.TargetFile === 'string' && argObj.TargetFile) ||
                 (typeof argObj.DirectoryPath === 'string' && argObj.DirectoryPath) ||
                 (typeof argObj.SearchPath === 'string' && argObj.SearchPath) ||
+                (typeof argObj.SearchDirectory === 'string' && argObj.SearchDirectory) ||
+                (typeof argObj.AbsolutePath === 'string' && argObj.AbsolutePath) ||
                 (typeof argObj.Cwd === 'string' && argObj.Cwd) ||
+                (typeof argObj.file_path === 'string' && argObj.file_path) ||
+                (typeof argObj.path === 'string' && argObj.path) ||
                 '';
               let inferred = directPath ? FileScanHelper.inferWorkspaceFromPath(directPath) : null;
 
               if (!inferred && typeof argObj.CommandLine === 'string') {
-                const cdMatch = argObj.CommandLine.match(/(?:^|&&|\s)(?:cd|ls(?:\s+-[a-zA-Z]+)*)\s+["']?(\/[^\s"'&;|]+)/);
+                const cdMatch = argObj.CommandLine.match(
+                  /(?:^|&&|;|\n|\s)(?:cd|ls(?:\s+-[a-zA-Z]+)*)\s+["']?((?:\/|[a-zA-Z]:[\\/])[^\s"'&;|\n]+)/
+                );
                 if (cdMatch && cdMatch[1]) {
                   inferred = FileScanHelper.inferWorkspaceFromPath(cdMatch[1]);
                 }
@@ -130,7 +199,7 @@ export class AntigravityLogParser {
               }
             }
 
-            toolCalls.push(RiskDetector.toSample(toolName, JSON.stringify(argObj || ''), ts || new Date().toISOString()));
+            toolCalls.push(RiskDetector.toSample(toolName, JSON.stringify(argObj), ts || new Date().toISOString()));
           }
         }
       }
@@ -147,7 +216,7 @@ export class AntigravityLogParser {
     }
 
     const totalInput = uncachedInput + cachedInput;
-    const costInfo = PricingCalculator.calculateCost(model, uncachedInput, cachedInput, outputTokens);
+    const rateInfo = PricingCalculator.getRateForModel(model);
     const projectName = FileScanHelper.extractProjectName(projectPath);
     const title = FileScanHelper.cleanTitle(firstPrompt, `Antigravity · ${projectName}`);
     const riskFindings = RiskDetector.analyzeSessionToolCalls(
@@ -175,10 +244,11 @@ export class AntigravityLogParser {
       outputTokens,
       reasoningTokens: 0,
       totalTokens: totalInput + outputTokens,
-      contextWindowLimit: costInfo.contextWindowLimit,
+      contextWindowLimit: rateInfo.contextWindow,
       peakContextTokens,
-      estimatedCostUsd: costInfo.estimatedCostUsd,
-      cacheSavedUsd: costInfo.cacheSavedUsd,
+      estimatedCostUsd: Number(totalCostUsd.toFixed(4)),
+      cacheSavedUsd: Number(totalSavedUsd.toFixed(4)),
+      dailyBuckets: Array.from(bucketMap.values()),
       riskFindings,
     };
   }

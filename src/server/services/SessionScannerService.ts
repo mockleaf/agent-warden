@@ -14,10 +14,12 @@ import { ClaudeLogParser } from './ClaudeLogParser.js';
 import { CodexLogParser, CodexRawSession } from './CodexLogParser.js';
 import { CodexSessionAssembler } from './CodexSessionAssembler.js';
 import { FileScanHelper } from './FileScanHelper.js';
+import { PricingCalculator } from './PricingCalculator.js';
 
 interface CachedFileEntry {
   mtimeMs: number;
   loopThreshold: number;
+  pricingVersion: string;
   value: unknown;
 }
 
@@ -49,6 +51,7 @@ export class SessionScannerService {
     hookSnippets: DashboardSnapshot['hookSnippets']
   ): DashboardSnapshot {
     const startMs = Date.now();
+    const pricingVersion = PricingCalculator.refreshOverrides();
     const sessions: SessionSummary[] = [];
     const visitedFiles = new Set<string>();
 
@@ -56,8 +59,8 @@ export class SessionScannerService {
     const codexRaws: CodexRawSession[] = [];
     for (const file of this.codexParser.listSessionFiles()) {
       visitedFiles.add(file);
-      // Codex 原始素材与死循环阈值无关，缓存键固定为 0
-      const raw = this.readWithCache<CodexRawSession>(file, 0, () =>
+      // Codex 原始素材仅存字数与工具调用，在 assemble 阶段实时按最新单价折算，无需随单价或阈值重扫磁盘
+      const raw = this.readWithCache<CodexRawSession>(file, 0, 'raw', () =>
         this.codexParser.parseSessionFile(file, codexTitles)
       );
       if (raw) {
@@ -76,6 +79,7 @@ export class SessionScannerService {
       const parsed = this.readWithCache<SessionSummary>(
         file,
         policy.loopThreshold,
+        pricingVersion,
         () => this.claudeParser.parseSessionFile(file, policy.loopThreshold),
         SessionScannerService.refreshActiveFlag
       );
@@ -89,6 +93,7 @@ export class SessionScannerService {
       const parsed = this.readWithCache<SessionSummary>(
         file,
         policy.loopThreshold,
+        pricingVersion,
         () => this.antigravityParser.parseSessionFile(file, policy.loopThreshold),
         SessionScannerService.refreshActiveFlag
       );
@@ -128,18 +133,24 @@ export class SessionScannerService {
   }
 
   /**
-   * 基于文件修改时间戳的增量缓存读取，未改动过的历史大文件无需重复解析
+   * 基于文件修改时间戳、熔断阈值与单价版本的增量缓存读取，未变更的历史大文件无需重复解析
    */
   private readWithCache<T>(
     filePath: string,
     loopThreshold: number,
+    pricingVersion: string,
     parseFn: () => T | null,
     onCacheHit?: (value: T, mtimeMs: number) => void
   ): T | null {
     try {
       const stat = fs.statSync(filePath);
       const cached = this.fileCache.get(filePath);
-      if (cached && cached.mtimeMs === stat.mtimeMs && cached.loopThreshold === loopThreshold) {
+      if (
+        cached &&
+        cached.mtimeMs === stat.mtimeMs &&
+        cached.loopThreshold === loopThreshold &&
+        cached.pricingVersion === pricingVersion
+      ) {
         const value = cached.value as T | null;
         if (value && onCacheHit) {
           onCacheHit(value, stat.mtimeMs);
@@ -147,7 +158,7 @@ export class SessionScannerService {
         return value;
       }
       const value = parseFn();
-      this.fileCache.set(filePath, { mtimeMs: stat.mtimeMs, loopThreshold, value });
+      this.fileCache.set(filePath, { mtimeMs: stat.mtimeMs, loopThreshold, pricingVersion, value });
       return value;
     } catch {
       return null;
@@ -234,35 +245,55 @@ export class SessionScannerService {
         });
       }
 
-      const dayKey = FileScanHelper.toLocalDateKey(s.updatedAt);
-      if (/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) {
-        const dayItem = dailyMap.get(dayKey);
-        if (dayItem) {
-          dayItem.costUsd = Number((dayItem.costUsd + s.estimatedCostUsd).toFixed(4));
-          dayItem.savedUsd = Number((dayItem.savedUsd + s.cacheSavedUsd).toFixed(4));
-          dayItem.tokens += s.totalTokens;
-          dayItem.sessions += 1;
-        } else {
-          dailyMap.set(dayKey, {
-            date: dayKey,
-            costUsd: s.estimatedCostUsd,
-            savedUsd: s.cacheSavedUsd,
-            tokens: s.totalTokens,
-            sessions: 1,
-          });
+      if (s.dailyBuckets && s.dailyBuckets.length > 0) {
+        for (const bucket of s.dailyBuckets) {
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(bucket.date)) continue;
+          const dayItem = dailyMap.get(bucket.date);
+          if (dayItem) {
+            dayItem.costUsd = Number((dayItem.costUsd + bucket.costUsd).toFixed(4));
+            dayItem.savedUsd = Number((dayItem.savedUsd + bucket.savedUsd).toFixed(4));
+            dayItem.tokens += bucket.tokens;
+            dayItem.sessions += 1;
+          } else {
+            dailyMap.set(bucket.date, {
+              date: bucket.date,
+              costUsd: bucket.costUsd,
+              savedUsd: bucket.savedUsd,
+              tokens: bucket.tokens,
+              sessions: 1,
+            });
+          }
+        }
+      } else {
+        const dayKey = FileScanHelper.toLocalDateKey(s.updatedAt);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) {
+          const dayItem = dailyMap.get(dayKey);
+          if (dayItem) {
+            dayItem.costUsd = Number((dayItem.costUsd + s.estimatedCostUsd).toFixed(4));
+            dayItem.savedUsd = Number((dayItem.savedUsd + s.cacheSavedUsd).toFixed(4));
+            dayItem.tokens += s.totalTokens;
+            dayItem.sessions += 1;
+          } else {
+            dailyMap.set(dayKey, {
+              date: dayKey,
+              costUsd: s.estimatedCostUsd,
+              savedUsd: s.cacheSavedUsd,
+              tokens: s.totalTokens,
+              sessions: 1,
+            });
+          }
         }
       }
     }
 
-    const blockedEvents = interceptEvents.filter((e) => e.status === 'blocked');
-    const blockedProtectedUsd = blockedEvents.reduce((acc, cur) => acc + cur.estimatedSavedUsd, 0);
+    // 演练模拟事件 (simulator) 仅在防火墙时间线展示，不混入真实会话风险数与累计省钱金额
+    const realBlockedEvents = interceptEvents.filter((e) => e.status === 'blocked' && e.provider !== 'simulator');
+    const blockedProtectedUsd = realBlockedEvents.reduce((acc, cur) => acc + cur.estimatedSavedUsd, 0);
 
-    for (const ev of interceptEvents) {
-      if (ev.status === 'blocked') {
-        if (ev.category === 'loop_retry') loopCount += 1;
-        else if (ev.category === 'secret_access') secretAccessCount += 1;
-        else if (ev.category === 'dangerous_command') dangerousCommandCount += 1;
-      }
+    for (const ev of realBlockedEvents) {
+      if (ev.category === 'loop_retry') loopCount += 1;
+      else if (ev.category === 'secret_access') secretAccessCount += 1;
+      else if (ev.category === 'dangerous_command') dangerousCommandCount += 1;
     }
 
     const topProjects = Array.from(projectMap.values())
@@ -287,13 +318,13 @@ export class SessionScannerService {
         loopCount,
         secretAccessCount,
         dangerousCommandCount,
-        blockedEventsCount: blockedEvents.length,
+        blockedEventsCount: realBlockedEvents.length,
         totalProtectedUsd: Number((cacheSavedUsd + blockedProtectedUsd).toFixed(2)),
       },
       providerBreakdown,
       topProjects,
       dailyTrend,
-      recentSessions: sessions.slice(0, 80),
+      recentSessions: sessions.slice(0, 500),
       recentRisks: allRisks.slice(0, 40),
       policy,
       interceptEvents: interceptEvents.slice(0, 50),

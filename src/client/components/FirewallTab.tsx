@@ -20,6 +20,7 @@ export const FirewallTab: React.FC<FirewallTabProps> = ({
   locale,
   onUpdatePolicy,
   onSimulate,
+  onResolveEvent,
 }) => {
   const i18nRoot = I18N[locale];
   const t = i18nRoot.firewall;
@@ -133,7 +134,7 @@ export const FirewallTab: React.FC<FirewallTabProps> = ({
             </div>
             <p className="mt-1.5 text-xs text-slate-300">{t.simDesc}</p>
 
-            <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-3 lg:grid-cols-1 xl:grid-cols-3">
               <button
                 type="button"
                 onClick={() => void onSimulate('loop')}
@@ -178,7 +179,7 @@ export const FirewallTab: React.FC<FirewallTabProps> = ({
                     {copiedKey === 'claude' ? i18nRoot.copiedShort : i18nRoot.copyBtnShort}
                   </button>
                 </div>
-                <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-slate-300">
+                <pre className="overflow-x-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-slate-300">
                   {hookSnippets.claudeSettingsJson}
                 </pre>
               </div>
@@ -195,7 +196,7 @@ export const FirewallTab: React.FC<FirewallTabProps> = ({
                     {copiedKey === 'codex' ? i18nRoot.copiedShort : i18nRoot.copyBtnShort}
                   </button>
                 </div>
-                <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-slate-300">
+                <pre className="overflow-x-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-slate-300">
                   {hookSnippets.codexHooksJson}
                 </pre>
                 <p className="mt-2 text-[11px] text-amber-300/80">{t.codexTrustNote}</p>
@@ -239,21 +240,37 @@ export const FirewallTab: React.FC<FirewallTabProps> = ({
                     </code>
                   </div>
 
-                  <span
-                    className={`shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium ${
-                      ev.status === 'pending'
-                        ? 'animate-pulse bg-amber-500/20 text-amber-300'
-                        : ev.status === 'blocked'
+                  {ev.status === 'pending' ? (
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      <span className="animate-pulse rounded-lg bg-amber-500/20 px-2.5 py-1 text-xs font-medium text-amber-300">
+                        {t.statusPending}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void onResolveEvent(ev.id, 'approve')}
+                        className="rounded-lg border border-white/15 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
+                      >
+                        {t.approveBtn}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void onResolveEvent(ev.id, 'block')}
+                        className="rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white transition hover:bg-rose-500"
+                      >
+                        {t.blockBtn}
+                      </button>
+                    </div>
+                  ) : (
+                    <span
+                      className={`shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium ${
+                        ev.status === 'blocked'
                           ? 'bg-emerald-500/20 text-emerald-300'
                           : 'bg-slate-700 text-slate-300'
-                    }`}
-                  >
-                    {ev.status === 'pending'
-                      ? t.statusPending
-                      : ev.status === 'blocked'
-                        ? t.statusBlocked
-                        : t.statusApproved}
-                  </span>
+                      }`}
+                    >
+                      {ev.status === 'blocked' ? t.statusBlocked : t.statusApproved}
+                    </span>
+                  )}
                 </div>
               );
             })}

@@ -70,12 +70,21 @@ export const App: React.FC = () => {
   };
 
   const pendingEvent = snapshot?.interceptEvents.find((e) => e.status === 'pending');
+  // 仅在 macOS Electron 无边框窗口内且窗口未超宽居中时预留左上角红黄绿系统按钮避让宽度
+  const isMacDesktop =
+    typeof navigator !== 'undefined' &&
+    /Electron/i.test(navigator.userAgent) &&
+    /Mac/i.test(navigator.platform || navigator.userAgent);
 
   return (
     <div className="min-h-screen bg-[#090d16] text-slate-100">
       {/* 顶部导航栏（兼容桌面端无边框窗口拖拽） */}
       <header className="app-drag-region sticky top-0 z-30 border-b border-white/10 bg-[#090d16]/90 backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-6 py-3.5 pl-20 sm:pl-6">
+        <div
+          className={`mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 py-3.5 pr-6 ${
+            isMacDesktop ? 'pl-24 2xl:pl-6' : 'pl-6'
+          }`}
+        >
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/15 ring-1 ring-emerald-400/30">
               <Shield className="h-5 w-5 text-emerald-400" />
@@ -164,6 +173,7 @@ export const App: React.FC = () => {
             {activeTab === 'sessions' && (
               <SessionsTab
                 sessions={snapshot.recentSessions}
+                totalIndexedCount={snapshot.totals.sessionCount}
                 locale={locale}
                 budgetUsd={snapshot.policy.sessionBudgetUsd}
               />
