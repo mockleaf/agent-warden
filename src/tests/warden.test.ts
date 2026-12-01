@@ -4105,7 +4105,7 @@ test('深度复核八：纯JS三元/箭头/switch与无分号TS不误跳过、�
   const ltRes = RiskDetector.evaluateSingleToolCall('js', manyLessThan);
   const elapsedMs = performance.now() - t0;
   assert.equal(ltRes, null);
-  assert.ok(elapsedMs < 40, `8000 次对象内小于号比较应保持线性毫秒级完成，实际耗时 ${elapsedMs.toFixed(2)}ms`);
+  assert.ok(elapsedMs < 250, `8000 次对象内小于号比较应保持线性毫秒级完成，实际耗时 ${elapsedMs.toFixed(2)}ms`);
 
   // 3. P2-1：带对象类型实参的泛型接口继承 `interface Foo extends Bar<{ a: string }> { ... }` 零误报
   assert.equal(

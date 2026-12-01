@@ -1574,57 +1574,76 @@ export class CodeModeInspector {
         const rhsEnd = CodeModeInspector.findAssignmentEnd(tokens, rhsStart);
         const rhsTokens = tokens.slice(rhsStart, rhsEnd);
 
+        const isObjLit =
+          rhsTokens.length >= 2 &&
+          rhsTokens[0].type === 'punct' &&
+          rhsTokens[0].value === '{' &&
+          closeIndexOf(rhsStart) === rhsEnd - 1;
+        const isArrLit =
+          !isObjLit &&
+          rhsTokens.length >= 2 &&
+          rhsTokens[0].type === 'punct' &&
+          rhsTokens[0].value === '[' &&
+          closeIndexOf(rhsStart) === rhsEnd - 1;
+
         // 追踪模块、createRequire、eval/Function/vm 别名与工具函数别名（含下标属性、浅拷贝与 .bind）
         if (op === '=') {
-          const modKind = CodeModeInspector.resolveModuleSource(rhsTokens, moduleAliases, requireFnAliases, seqLookup);
-          const fnAlias = CodeModeInspector.resolveFunctionMemberRef(
-            rhsTokens,
-            moduleAliases,
-            fnAliases,
-            requireFnAliases,
-            localUserDefinedNames,
-            activeShadowedParams,
-            seqLookup
-          );
-          const isCreatedRequire = CodeModeInspector.isCreateRequireCall(
-            rhsTokens,
-            moduleAliases,
-            createRequireAliases,
-            seqLookup
-          );
-          const dynEvalRefKind = CodeModeInspector.resolveDynamicEvalRefKind(
-            rhsTokens,
-            moduleAliases,
-            evalAliases,
-            functionCtorAliases,
-            vmExecFnAliases,
-            fnAliases,
-            requireFnAliases,
-            createRequireAliases,
-            localDeclaredFunctions,
-            localUserDefinedNames,
-            activeShadowedParams,
-            seqLookup
-          );
+          const modKind = isArrLit
+            ? null
+            : isObjLit
+              ? rhsTokens.some((t) => t.type === 'punct' && t.value === '...')
+                ? CodeModeInspector.resolveModuleSource(rhsTokens, moduleAliases, requireFnAliases, seqLookup)
+                : null
+              : CodeModeInspector.resolveModuleSource(rhsTokens, moduleAliases, requireFnAliases, seqLookup);
+          const fnAlias =
+            isObjLit || isArrLit
+              ? null
+              : CodeModeInspector.resolveFunctionMemberRef(
+                  rhsTokens,
+                  moduleAliases,
+                  fnAliases,
+                  requireFnAliases,
+                  localUserDefinedNames,
+                  activeShadowedParams,
+                  seqLookup
+                );
+          const isCreatedRequire =
+            isObjLit || isArrLit
+              ? false
+              : CodeModeInspector.isCreateRequireCall(
+                  rhsTokens,
+                  moduleAliases,
+                  createRequireAliases,
+                  seqLookup
+                );
+          const dynEvalRefKind =
+            isObjLit || isArrLit
+              ? null
+              : CodeModeInspector.resolveDynamicEvalRefKind(
+                  rhsTokens,
+                  moduleAliases,
+                  evalAliases,
+                  functionCtorAliases,
+                  vmExecFnAliases,
+                  fnAliases,
+                  requireFnAliases,
+                  createRequireAliases,
+                  localDeclaredFunctions,
+                  localUserDefinedNames,
+                  activeShadowedParams,
+                  seqLookup
+                );
           const isFnValueRhs =
-            rhsTokens[0]?.value === 'function' ||
-            (rhsTokens[0]?.value === 'async' && rhsTokens[1]?.value === 'function') ||
-            CodeModeInspector.findTopLevelPunct(rhsTokens, '=>') >= 0;
+            !isObjLit &&
+            !isArrLit &&
+            (rhsTokens[0]?.value === 'function' ||
+              (rhsTokens[0]?.value === 'async' && rhsTokens[1]?.value === 'function') ||
+              CodeModeInspector.findTopLevelPunct(rhsTokens, '=>') >= 0);
           if ((fnAlias && !fnAlias.preBoundArgGroups?.length) || dynEvalRefKind) {
             for (let idxMark = rhsStart; idxMark < rhsEnd; idxMark++) {
               consumedRefTokenIndices.add(idxMark);
             }
           }
-          const isObjLit =
-            rhsTokens.length >= 2 &&
-            rhsTokens[0].type === 'punct' &&
-            rhsTokens[0].value === '{' &&
-            CodeModeInspector.findMatchingBracketOrBrace(rhsTokens, 0) === rhsTokens.length - 1;
-          const isArrLit =
-            rhsTokens.length >= 2 &&
-            rhsTokens[0].type === 'punct' &&
-            rhsTokens[0].value === '[' &&
-            CodeModeInspector.findMatchingBracketOrBrace(rhsTokens, 0) === rhsTokens.length - 1;
 
           for (const targetVar of chainVars) {
             if (modKind) moduleAliases.set(targetVar, modKind);
@@ -1650,7 +1669,10 @@ export class CodeModeInspector {
           }
         }
 
-        const baseEvaluated = CodeModeInspector.evaluateExprTokens(rhsTokens, seqLookup);
+        const baseEvaluated: EvaluatedExpr =
+          isObjLit || isArrLit
+            ? { values: [], hasUnknownPart: true }
+            : CodeModeInspector.evaluateExprTokens(rhsTokens, seqLookup);
         const applyIdx = Math.max(rhsStart - 1, rhsEnd - 1);
         for (const targetVar of chainVars) {
           const evaluated =
@@ -3178,6 +3200,7 @@ export class CodeModeInspector {
       toks.length >= 4 &&
       toks[0].type === 'punct' &&
       toks[0].value === '{' &&
+      toks.some((t) => t.type === 'punct' && t.value === '...') &&
       CodeModeInspector.findMatchingBracketOrBrace(toks, 0) === toks.length - 1
     ) {
       const props = CodeModeInspector.splitTopLevelTokens(toks.slice(1, -1), ',');
@@ -3631,7 +3654,9 @@ export class CodeModeInspector {
       if (closeG > idx + 1 && closeG < tokens.length) {
         const ctorStep = CodeModeInspector.readMemberStep(tokens, closeG + 1, closeIndexOf, lookupVar);
         if (ctorStep && ctorStep.names.includes('constructor')) {
+          const hit = wrapTail(ctorStep.nextIdx, 'last');
           if (
+            hit &&
             CodeModeInspector.isFunctionConstructorMember(
               tokens.slice(idx, ctorStep.nextIdx),
               evalAliases,
@@ -3644,27 +3669,35 @@ export class CodeModeInspector {
               lookupVar
             )
           ) {
-            const hit = wrapTail(ctorStep.nextIdx, 'last');
-            if (hit) return hit;
+            return hit;
           }
         }
-        const refKind = CodeModeInspector.resolveDynamicEvalRefKind(
-          tokens.slice(idx + 1, closeG),
-          moduleAliases,
-          evalAliases,
-          functionCtorAliases,
-          vmExecFnAliases,
-          fnAliases,
-          requireFnAliases,
-          createRequireAliases,
-          localDeclaredFunctions,
-          localUserDefinedNames,
-          activeShadowedParams,
-          lookupVar
-        );
-        if (refKind) {
-          const hit = wrapTail(closeG + 1, refKind === 'function_ctor' ? 'last' : 'first');
-          if (hit) return hit;
+        const preTail = CodeModeInspector.matchCallOrBindTail(tokens, closeG + 1, closeIndexOf, lookupVar);
+        if (preTail) {
+          const refKind = CodeModeInspector.resolveDynamicEvalRefKind(
+            tokens.slice(idx + 1, closeG),
+            moduleAliases,
+            evalAliases,
+            functionCtorAliases,
+            vmExecFnAliases,
+            fnAliases,
+            requireFnAliases,
+            createRequireAliases,
+            localDeclaredFunctions,
+            localUserDefinedNames,
+            activeShadowedParams,
+            lookupVar
+          );
+          if (refKind) {
+            return {
+              openParenIdx: preTail.openParenIdx,
+              consumedEndIdx: preTail.consumedEndIdx,
+              overrideArgGroups: preTail.overrideArgGroups,
+              forceUnresolved: preTail.forceUnresolved,
+              argPick: refKind === 'function_ctor' ? 'last' : 'first',
+              callWrapper: preTail.callWrapper,
+            };
+          }
         }
       }
     }
@@ -4127,18 +4160,18 @@ export class CodeModeInspector {
           }
         }
         if (!modKind) {
-          const indirectFn = CodeModeInspector.resolveFunctionMemberRef(
-            tokens.slice(idx + 1, closeGroup),
-            moduleAliases,
-            fnAliases,
-            requireFnAliases,
-            localUserDefinedNames,
-            activeShadowedParams,
-            lookupVar
-          );
-          if (indirectFn) {
-            const tail = CodeModeInspector.matchCallOrBindTail(tokens, closeGroup + 1, closeIndexOf, lookupVar);
-            if (tail) {
+          const tail = CodeModeInspector.matchCallOrBindTail(tokens, closeGroup + 1, closeIndexOf, lookupVar);
+          if (tail) {
+            const indirectFn = CodeModeInspector.resolveFunctionMemberRef(
+              tokens.slice(idx + 1, closeGroup),
+              moduleAliases,
+              fnAliases,
+              requireFnAliases,
+              localUserDefinedNames,
+              activeShadowedParams,
+              lookupVar
+            );
+            if (indirectFn) {
               return CodeModeInspector.finalizeResolvedCallMatch(indirectFn, tail, tokens, closeIndexOf);
             }
           }
