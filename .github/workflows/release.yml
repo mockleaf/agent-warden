@@ -68,7 +68,7 @@ jobs:
           ### ✨ Highlights / 核心能力
           - **30+ AI Coding Agents Cost & Cache Radar**: Zero-config local session & SQLite scan across Claude Code, OpenAI Codex, Cursor, OpenCode, Gemini / Antigravity, Cline, Qwen Code, Factory Droid, and more — 100% on-device (\`127.0.0.1\`).
           - **1-Click \`PreToolUse\` Live Firewall**: Instant 15-second hold-to-approve circuit breaker blocking \`rm -rf\`, \`git push --force\`, \`.env\` / SSH secret leaks, and runaway loops across Shell & JS/TS Code Mode.
-          - **Zero-Install CLI Alternative**: \`npx agent-warden\` (Node.js 22.13+).
+          - **100% Local & Fail-Open Safety**: Zero accounts, zero cloud telemetry, on-device secret redaction, and self-checking hooks that never stall your terminal if closed.
 
           ### 📦 Downloads / 安装包下载
 

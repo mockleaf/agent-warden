@@ -6,7 +6,6 @@ English | [简体中文](./README.zh-CN.md)
 
 [![CI](https://github.com/mockleaf/agent-warden/actions/workflows/ci.yml/badge.svg)](https://github.com/mockleaf/agent-warden/actions/workflows/ci.yml)
 [![Releases](https://img.shields.io/github/v/release/mockleaf/agent-warden?include_prereleases&label=Desktop%20App&color=34d399)](https://github.com/mockleaf/agent-warden/releases)
-[![npm](https://img.shields.io/npm/v/agent-warden?label=npx%20agent-warden&color=38bdf8)](https://www.npmjs.com/package/agent-warden)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![Local-First](https://img.shields.io/badge/Privacy-100%25%20On--Device-38bdf8.svg)](#privacy--security)
 [![Agents](https://img.shields.io/badge/Supports-30%2B%20Agents%20%7C%20Claude%20%7C%20Codex%20%7C%20Cursor%20%7C%20OpenCode-f59e0b.svg)](#features)
@@ -19,18 +18,9 @@ When you run several AI coding agents in parallel — in terminals, IDEs, or mul
   <img src="./assets/demo.gif" alt="Agent Warden — 10-second live overview, 15s countdown firewall & share card demo" width="100%" />
 </p>
 
-## Try in 5 Seconds
+## Quick Start
 
-### Option 1 · One-Line Zero-Install CLI (Node.js 22.13+)
-
-Zero runtime dependencies (~325 KB download) — scans your local sessions and opens the dashboard in your browser immediately:
-
-```bash
-npx agent-warden          # launch local web radar at http://127.0.0.1:4789
-npx agent-warden status   # instant one-shot terminal summary
-```
-
-### Option 2 · Out-of-the-Box Native Desktop App (No Node.js Needed)
+### Option 1 · Out-of-the-Box Native Desktop App (No Node.js Needed)
 
 Download the pre-built installer for your system from [**GitHub Releases**](https://github.com/mockleaf/agent-warden/releases) — bundles its own runtime, lives in your menu bar / system tray, and supports **1-Click Hook Connection** inside the UI:
 
@@ -46,7 +36,7 @@ Download the pre-built installer for your system from [**GitHub Releases**](http
 > - **macOS**: After dragging `Agent Warden.app` into `Applications`, right-click → **Open** (or run `xattr -cr "/Applications/Agent Warden.app"` once in Terminal if macOS Gatekeeper blocks it).
 > - **Windows**: If SmartScreen shows *"Windows protected your PC"*, click **More info → Run anyway**.
 
-### Option 3 · Run from Source
+### Option 2 · Run from Source / Local CLI (Node.js 22.13+)
 
 Requires Node.js 22.13+ (24 LTS recommended) and `pnpm`:
 
@@ -55,8 +45,9 @@ git clone https://github.com/mockleaf/agent-warden.git
 cd agent-warden
 pnpm install
 
-pnpm run desktop   # native desktop window + menu-bar / tray icon
-pnpm start         # local web dashboard in your browser
+pnpm run desktop                       # native desktop window + menu-bar / tray icon
+pnpm start                             # local web dashboard at http://127.0.0.1:4789
+node dist-server/cli/warden.js status  # instant one-shot terminal summary
 ```
 
 ## Features

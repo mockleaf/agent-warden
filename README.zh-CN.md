@@ -6,7 +6,6 @@
 
 [![CI](https://github.com/mockleaf/agent-warden/actions/workflows/ci.yml/badge.svg)](https://github.com/mockleaf/agent-warden/actions/workflows/ci.yml)
 [![Releases](https://img.shields.io/github/v/release/mockleaf/agent-warden?include_prereleases&label=Desktop%20App&color=34d399)](https://github.com/mockleaf/agent-warden/releases)
-[![npm](https://img.shields.io/npm/v/agent-warden?label=npx%20agent-warden&color=38bdf8)](https://www.npmjs.com/package/agent-warden)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![Local-First](https://img.shields.io/badge/Privacy-100%25%20本机运行-38bdf8.svg)](#隐私与安全)
 [![Agents](https://img.shields.io/badge/支持-30%2B%20工具%20%7C%20Claude%20%7C%20Codex%20%7C%20Cursor%20%7C%20OpenCode-f59e0b.svg)](#核心功能)
@@ -19,18 +18,9 @@
   <img src="./assets/demo.gif" alt="Agent Warden — 10秒实机总览、15秒倒计时拦截弹窗与晒图战报演示" width="100%" />
 </p>
 
-## 5 秒快速体验
+## 快速上手
 
-### 方式一 · 一行命令免安装启动（Node.js 22.13+）
-
-零第三方运行时依赖（压缩包体积约 325 KB），一行命令直接扫描本机记录并在浏览器打开雷达面板：
-
-```bash
-npx agent-warden          # 启动本地可视化面板 http://127.0.0.1:4789
-npx agent-warden status   # 在终端直接输出本机账单与风险速览
-```
-
-### 方式二 · 开箱即用原生桌面安装包（电脑没装 Node 也能直接用）
+### 方式一 · 开箱即用原生桌面安装包（电脑没装 Node 也能直接用）
 
 前往 [**GitHub Releases**](https://github.com/mockleaf/agent-warden/releases) 下载对应系统安装包——内置独立运行时、关窗常驻顶部菜单栏/右下角系统托盘、支持开机静默自启与**界面内一键接入钩子**：
 
@@ -46,7 +36,7 @@ npx agent-warden status   # 在终端直接输出本机账单与风险速览
 > - **macOS**：拖入 `Applications` 后首次请**右键图标 → 打开**；若系统提示“已损坏/无法验证开发者”，在终端执行一次 `xattr -cr "/Applications/Agent Warden.app"` 即可正常打开。
 > - **Windows**：首次启动若弹出蓝色保护框，点击 **更多信息 → 仍要运行** 即可。
 
-### 方式三 · 从源码运行
+### 方式二 · 从源码运行桌面端、Web 面板或命令行（Node.js 22.13+）
 
 需要 Node.js 22.13+（推荐 24 LTS）和 `pnpm`：
 
@@ -55,8 +45,9 @@ git clone https://github.com/mockleaf/agent-warden.git
 cd agent-warden
 pnpm install
 
-pnpm run desktop   # 启动原生桌面窗口 + 顶部菜单栏/托盘常驻图标
-pnpm start         # 在浏览器打开本地控制台
+pnpm run desktop                       # 启动原生桌面窗口 + 顶部菜单栏/托盘常驻图标
+pnpm start                             # 在浏览器打开本地控制台 http://127.0.0.1:4789
+node dist-server/cli/warden.js status  # 在终端直接输出本机账单与风险速览
 ```
 
 ## 核心功能
