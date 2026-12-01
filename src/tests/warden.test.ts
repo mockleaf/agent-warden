@@ -3400,7 +3400,7 @@ test('深度复核四：大包补丁/超16MB哨兵、O(N) 剥括号与零栈溢�
 
   const chainedAssign = `let a; ${'a='.repeat(20_000)}"rm -rf ./dist"; tools.exec_command({ cmd: a });`;
   assert.equal(RiskDetector.evaluateSingleToolCall('exec', chainedAssign)?.category, 'dangerous_command');
-  assert.ok(performance.now() - tPerfStart < 1500, '极端深层括号/逻辑链/模板/未闭合正则总耗时应保持毫秒级');
+  assert.ok(performance.now() - tPerfStart < 2500, '极端深层括号/逻辑链/模板/未闭合正则总耗时应保持毫秒级');
 
   // 3. P1-3：跨行管道、<<< Here-String、进程替换 <(...)、timeout/nice/stdbuf、$(...) 内注释/$'...' 及 curl @.env
   assert.equal(

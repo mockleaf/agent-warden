@@ -1596,7 +1596,7 @@ export class CodeModeInspector {
       if (varOpIdx >= 0) {
         const isDeclVar = isDeclVarLead;
         const op = tokens[varOpIdx].value;
-        const chainVars: string[] = [tok.value];
+        const chainVars = new Set<string>([tok.value]);
         consumedRefTokenIndices.add(i);
         let rhsStart = varOpIdx + 1;
         if (op === '=') {
@@ -1607,7 +1607,7 @@ export class CodeModeInspector {
             tokens[rhsStart + 1]?.type === 'punct' &&
             tokens[rhsStart + 1].value === '='
           ) {
-            chainVars.push(tokens[rhsStart].value);
+            chainVars.add(tokens[rhsStart].value);
             consumedRefTokenIndices.add(rhsStart);
             rhsStart += 2;
           }
@@ -1698,12 +1698,18 @@ export class CodeModeInspector {
               localUserDefinedNames.add(targetVar);
             }
             if (isObjLit && !modKind) {
-              objEnv.set(targetVar, { innerTokens: rhsTokens.slice(1, -1), tainted: braceDepth > 0 || inFunction });
+              objEnv.set(targetVar, {
+                innerTokens: rhsTokens.slice(1, -1),
+                tainted: braceDepth > 0 || inFunction || chainVars.size > 1,
+              });
             } else {
               objEnv.delete(targetVar);
             }
             if (isArrLit) {
-              arrEnv.set(targetVar, { innerTokens: rhsTokens.slice(1, -1), tainted: braceDepth > 0 || inFunction });
+              arrEnv.set(targetVar, {
+                innerTokens: rhsTokens.slice(1, -1),
+                tainted: braceDepth > 0 || inFunction || chainVars.size > 1,
+              });
             } else {
               arrEnv.delete(targetVar);
             }
