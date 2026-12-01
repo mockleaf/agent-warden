@@ -8,6 +8,7 @@ import {
 } from '../../shared/agentCatalog.js';
 import { AgentProvider, RiskCategory, RiskFinding, RiskSeverity } from '../../shared/types.js';
 import { CodeModeInspector } from './CodeModeInspector.js';
+import { InlineScriptInspector } from './InlineScriptInspector.js';
 import { SessionRiskTracker } from './SessionRiskTracker.js';
 
 export interface ToolCallSample {
@@ -147,6 +148,7 @@ export class RiskDetector {
     'python',
     'python3',
     'node',
+    'nodejs',
     'bun',
     'deno',
     'tsx',
@@ -158,7 +160,7 @@ export class RiskDetector {
 
   // 内联脚本（python -c / node -e 等）实际操作数据库或调用 SQL 客户端的特征，避免把 print("DROP TABLE ...") 纯打印文本误判为执行删表
   private static readonly INLINE_SCRIPT_DB_EXEC_RE =
-    /\b(?:sqlite3?|psycopg2?|asyncpg|pg|postgres|pymysql|mysql2?|mysqldb|mariadb|duckdb|pyodbc|oracledb|cx_oracle|mssql|pymssql|clickhouse[_-]?connect|clickhouse[_-]?driver|snowflake|sqlalchemy|sqlmodel|peewee|tortoise|prisma|knex|sequelize|typeorm|drizzle|kysely|better[_-]sqlite3|activerecord|sequel|pdo|mysqli|dbi)\b|(?:\.\s*(?:execute|executemany|executescript|exec_driver_sql|raw|query|queryRaw|queryRawUnsafe|executeRaw|executeRawUnsafe|unsafe)\s*\(|\$\s*(?:executeRaw|executeRawUnsafe|queryRaw|queryRawUnsafe)\b|\b(?:conn|connection|cursor|cur|db|pool|client|session|engine|knex|prisma|pdo)\s*\.\s*(?:exec|run|all|get|prepare)\s*\()|\b(?:subprocess|os\.system|os\.popen|child_process|execSync|spawnSync|execFileSync)\b[\s\S]{0,240}\b(?:psql|mysql|mariadb|sqlite3|sqlcmd|duckdb|cockroach|turso|clickhouse-client|snowsql|bq)\b/i;
+    /(?:\.\s*(?:execute|executemany|executescript|exec_driver_sql|raw|query|queryRaw|queryRawUnsafe|executeRaw|executeRawUnsafe|unsafe)\s*\(|\$\s*(?:executeRaw|executeRawUnsafe|queryRaw|queryRawUnsafe)\b|\b(?:conn|connection|cursor|cur|db|pool|client|session|engine|knex|prisma|pdo)\s*\.\s*(?:exec|run|all|get|prepare)\s*\()/i;
 
   // 结构化 JSON 敏感字段名匹配（覆盖常见下划线、连字符与驼峰命名，含 SECRET_KEY / secretKey、signing_key、AWS access_key 与通用 token）
   private static readonly SENSITIVE_FIELD_NAME_RE =
@@ -739,14 +741,41 @@ export class RiskDetector {
 
     for (const pipeline of pipelines) {
       const isSingleStage = pipeline.length === 1;
-      for (const rawTokens of pipeline) {
-        const tokens = RiskDetector.stripCommandWrappers(rawTokens);
+      const cleanedStages = pipeline.map((raw) => RiskDetector.stripCommandWrappers(raw));
+      const stageInlines = cleanedStages.map((tokens) => InlineScriptInspector.extractAll(tokens));
+
+      for (let stageIdx = 0; stageIdx < pipeline.length; stageIdx++) {
+        const tokens = cleanedStages[stageIdx];
         if (tokens.length === 0) continue;
 
         const exe = tokens[0].replace(/^.*[\\/]/, '').toLowerCase();
         const args = tokens.slice(1);
         if (RiskDetector.containsSecretFileAccess(tokens[0])) {
           return true;
+        }
+
+        const inline = stageInlines[stageIdx];
+        const ignoredInlineArgIndices = new Set<number>();
+        if (inline?.javascript && inline.sources.length > 0) {
+          for (const src of inline.sources) {
+            if (RiskDetector.inspectInlineJsForSecretAccess(src, depth)) return true;
+          }
+          for (const idx of inline.sourceIndices) ignoredInlineArgIndices.add(idx - 1);
+        } else if (inline && inline.sources.length > 0 && inline.sources.every((src) => InlineScriptInspector.isLiteralOutput(src))) {
+          for (const idx of inline.sourceIndices) ignoredInlineArgIndices.add(idx - 1);
+        }
+
+        // 检查通过管道送入解释器标准输入的脚本（如 printf "fs.readFileSync('.env')" | node）
+        if (stageIdx > 0 && inline?.readsStdin) {
+          const upstreamTokens = RiskDetector.pipelineSource(pipeline, stageIdx);
+          const printed = RiskDetector.extractPrintedStdin(upstreamTokens);
+          if (printed !== null) {
+            if (inline.javascript) {
+              if (RiskDetector.inspectInlineJsForSecretAccess(printed, depth)) return true;
+            } else if (!InlineScriptInspector.isLiteralOutput(printed) && RiskDetector.containsSecretFileAccess(printed)) {
+              return true;
+            }
+          }
         }
 
         if (exe === 'eval' && args.length > 0) {
@@ -786,8 +815,24 @@ export class RiskDetector {
           if (handledSubShell) continue;
         }
 
-        // 单阶段无管道的纯打印指令（echo / printf）仅检查真实文件重定向输出目标（如 echo x > .env），忽略 >&2 / 2>&1 等文件描述符复制
-        if (isSingleStage && (exe === 'echo' || exe === 'printf')) {
+        // 单阶段纯打印、纯过滤链，或直接喂给已由下游语义分析器核验的标准输入解释器（如 printf "console.log('.env')" | node）时，仅检查文件重定向目标
+        const feedsInspectedStdinInterpreter =
+          (exe === 'echo' || exe === 'printf') &&
+          stageInlines.some((downstreamInline, dsIdx) => {
+            if (dsIdx <= stageIdx || !downstreamInline?.readsStdin) return false;
+            return RiskDetector.pipelineSource(pipeline, dsIdx) === tokens ||
+              RiskDetector.pipelineSourceIndex(pipeline, dsIdx) === stageIdx;
+          });
+        if (
+          (isSingleStage ||
+            feedsInspectedStdinInterpreter ||
+            pipeline.every((stage) =>
+              ['echo', 'printf', 'cat', 'head', 'tail', 'tee', 'wc', 'sort', 'uniq', 'cut', 'tr'].includes(
+                stage[0]?.replace(/^.*[\\/]/, '').toLowerCase()
+              )
+            )) &&
+          (exe === 'echo' || exe === 'printf')
+        ) {
           for (let i = 0; i < args.length; i++) {
             const tok = args[i];
             if (/^(?:\d*[<>]&(?:\d+|-)|&>?-)$/.test(tok)) {
@@ -830,8 +875,9 @@ export class RiskDetector {
           gitSub === 'commit' || gitSub === 'tag' || gitSub === 'merge' || gitSub === 'notes' || gitSub === 'stash';
 
         for (let i = 0; i < args.length; i++) {
+          if (ignoredInlineArgIndices.has(i)) continue;
           const tok = args[i];
-          if (tok.startsWith('__procsub__:')) {
+          if (tok.startsWith('__procsub__:') || tok === InlineScriptInspector.STDIN_MARKER) {
             continue;
           }
           // 跳过 git commit / tag / merge / notes / stash 的 -m / -am / -sm / -m"..." / --message 提交说明文本参数
@@ -910,9 +956,150 @@ export class RiskDetector {
     return tracker.finalize(projectName);
   }
 
-  /**
-   * 线性时间 O(N) 高危命令分词检测器：零正则回溯风险，兼容分号/管道/子括号/bash -lc 及任意参数顺序，不误伤文件名与提交说明
-   */
+  /** 沿不改变标准输出内容的 tee/cat 回溯解释器上游脚本来源下标。 */
+  private static pipelineSourceIndex(pipeline: string[][], consumerIndex: number): number {
+    let index = consumerIndex - 1;
+    while (index > 0) {
+      const tokens = RiskDetector.stripCommandWrappers(pipeline[index]);
+      const exe = tokens[0]?.replace(/^.*[\\/]/, '').toLowerCase();
+      if (exe === 'tee' || (exe === 'cat' && tokens.slice(1).every((arg) => arg.startsWith('-')))) index -= 1;
+      else break;
+    }
+    return index;
+  }
+
+  /** 沿不改变标准输出内容的 tee/cat 回溯解释器的脚本来源。 */
+  private static pipelineSource(pipeline: string[][], consumerIndex: number): string[] {
+    return RiskDetector.stripCommandWrappers(pipeline[RiskDetector.pipelineSourceIndex(pipeline, consumerIndex)]);
+  }
+
+  /** 还原 echo / printf 写入管道标准输出的文本内容，供下游 node/python 等解释器做静态检查。 */
+  private static extractPrintedStdin(upstreamTokens: string[]): string | null {
+    const exe = upstreamTokens[0]?.replace(/^.*[\\/]/, '').toLowerCase() || '';
+    if (exe !== 'echo' && exe !== 'printf') return null;
+
+    const cleanArgs: string[] = [];
+    for (let i = 1; i < upstreamTokens.length; i++) {
+      const tok = upstreamTokens[i];
+      if (/^(?:\d*>>?|\d*<|&>>?|\d*>\|)$/.test(tok)) {
+        i += 1;
+        continue;
+      }
+      if (/^(?:\d*[<>]&(?:\d+|-)|&>?-|\d*>>?.+|\d*<[^<].*|&>>?.+|\d*>\|.+)$/.test(tok)) {
+        continue;
+      }
+      cleanArgs.push(tok);
+    }
+
+    const decodeEscapes = (text: string, decodePercent = false): string =>
+      text.replace(decodePercent ? /\\([\\nrt"'])|%%/g : /\\([\\nrt"'])/g, (match, esc?: string) => {
+        if (match === '%%') return '%';
+        if (esc === 'n') return '\n';
+        if (esc === 'r') return '\r';
+        if (esc === 't') return '\t';
+        if (esc === '\\') return '\\';
+        if (esc === '"') return '"';
+        if (esc === "'") return "'";
+        return match;
+      });
+
+    if (exe === 'echo') {
+      let idx = 0;
+      let interpretEscapes = false;
+      while (idx < cleanArgs.length && /^-[neE]+$/.test(cleanArgs[idx])) {
+        if (cleanArgs[idx].includes('e')) interpretEscapes = true;
+        if (cleanArgs[idx].includes('E')) interpretEscapes = false;
+        idx += 1;
+      }
+      const joined = cleanArgs.slice(idx).join(' ');
+      return interpretEscapes ? decodeEscapes(joined) : joined;
+    }
+
+    let idx = 0;
+    if (cleanArgs[idx] === '-v') return null;
+    if (cleanArgs[idx] === '--') idx += 1;
+    const format = cleanArgs[idx];
+    if (format === undefined) return '';
+    const rest = cleanArgs.slice(idx + 1);
+    if (rest.length === 0) return decodeEscapes(format, true);
+
+    // 按 POSIX printf 语义仅解释 format 中的转义与占位符，不篡改 %s 传入的原始源码字符串
+    let argCursor = 0;
+    let output = '';
+    for (let pass = 0; pass < 64; pass++) {
+      const startCursor = argCursor;
+      for (let i = 0; i < format.length; i++) {
+        const ch = format[i];
+        if (ch === '\\' && i + 1 < format.length) {
+          const next = format[++i];
+          if (next === 'n') output += '\n';
+          else if (next === 'r') output += '\r';
+          else if (next === 't') output += '\t';
+          else if (next === '\\') output += '\\';
+          else if (next === '"') output += '"';
+          else if (next === "'") output += "'";
+          else output += `\\${next}`;
+        } else if (ch === '%') {
+          if (format[i + 1] === '%') {
+            output += '%';
+            i += 1;
+            continue;
+          }
+          const specMatch = format.slice(i).match(/^%[-+# 0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?([sbqdiuoxXfFeEgGc])/);
+          if (specMatch) {
+            const val = rest[argCursor++] ?? '';
+            output += specMatch[1] === 'b' ? decodeEscapes(val) : val;
+            i += specMatch[0].length - 1;
+          } else {
+            output += ch;
+          }
+        } else {
+          output += ch;
+        }
+      }
+      if (argCursor >= rest.length || argCursor === startCursor) break;
+    }
+    return output;
+  }
+
+  private static inspectInlineJsForDangerousCommand(
+    source: string,
+    depth: number
+  ): { labelZh: string; labelEn: string; severity: RiskSeverity } | null {
+    const inspected = CodeModeInspector.inspect(source);
+    if (inspected.hasUnresolvedDynamicExec) {
+      return { labelZh: '内联代码包含未完整核验的执行', labelEn: 'Unverified execution in inline code', severity: 'high' };
+    }
+    for (const command of inspected.commands) {
+      const hit = RiskDetector.detectDangerousCommand(command, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  private static inspectInlineJsForSecretAccess(source: string, depth: number): boolean {
+    const inspected = CodeModeInspector.inspect(source);
+    return (
+      inspected.hasUnresolvedDynamicFileAccess ||
+      inspected.paths.some((p) => RiskDetector.containsSecretFileAccess(p)) ||
+      inspected.commands.some((cmd) => RiskDetector.containsShellSecretFileAccess(cmd, depth + 1))
+    );
+  }
+
+  /** dd 默认输出到 stdout；只有真实输出文件/设备或未核验的下游才需要破坏性检查。 */
+  private static hasDdOutputFile(args: string[]): boolean {
+    const safe = new Set(['/dev/null', '/dev/stdout', '/dev/stderr', '/dev/fd/1', '/dev/fd/2']);
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (/^of=/i.test(arg) && !safe.has(arg.slice(3))) return true;
+      if (/^(?:[12]?>{1,2}|&>)$/.test(arg) && !safe.has(args[i + 1] ?? '')) return true;
+      const redirected = arg.match(/^(?:[12]?>{1,2}|&>)(.+)$/)?.[1];
+      if (redirected && !/^&[12]$/.test(redirected) && !safe.has(redirected)) return true;
+    }
+    return false;
+  }
+
+  /** 按 Shell 分词检查真实执行位置，并对已知解释器包装复用相同规则。 */
   private static detectDangerousCommand(
     rawCmd: string,
     depth: number
@@ -936,6 +1123,14 @@ export class RiskDetector {
 
       const exe = tokens[0].replace(/^.*[\\/]/, '').toLowerCase();
       const args = tokens.slice(1);
+
+      const inline = InlineScriptInspector.extractAll(tokens);
+      if (inline?.javascript && inline.sources.length > 0) {
+        for (const src of inline.sources) {
+          const hit = RiskDetector.inspectInlineJsForDangerousCommand(src, depth);
+          if (hit) return hit;
+        }
+      }
 
       // 递归解包 eval 拼接指令
       if (exe === 'eval' && args.length > 0) {
@@ -1043,6 +1238,8 @@ export class RiskDetector {
             }
           }
         } else if (sub === 'push') {
+          const options = subArgs.slice(0, subArgs.includes('--') ? subArgs.indexOf('--') : undefined);
+          if (options.some((arg) => arg === '--dry-run' || /^-[a-zA-Z]*n[a-zA-Z]*$/.test(arg))) continue;
           for (const tok of subArgs) {
             if (tok === '--') break;
             const isForceFlag = tok.toLowerCase() === '--force' || (/^-[a-zA-Z]+$/.test(tok) && /[fF]/.test(tok));
@@ -1115,7 +1312,7 @@ export class RiskDetector {
             severity: 'high',
           };
         }
-      } else if (exe.startsWith('mkfs') || (exe === 'dd' && args.some((a) => /^if=/i.test(a)))) {
+      } else if (exe.startsWith('mkfs') || (exe === 'dd' && (RiskDetector.hasDdOutputFile(args) || pipelines.some((pipeline) => pipeline.length > 1 && pipeline.includes(rawTokens))))) {
         return {
           labelZh: '底层磁盘格式化/覆写指令',
           labelEn: 'Low-level disk format/overwrite command',
@@ -1124,13 +1321,13 @@ export class RiskDetector {
       }
     }
 
-    // 检查通过管道向 Shell 解释器投喂高危脚本（如 echo "rm -rf ./dist" | sh 或 curl ... | bash）
+    // 检查通过管道向 Shell 或 Node/Bun/Python 等解释器标准输入投喂高危脚本（如 printf "..." | node 或 curl ... | bash）
     for (const pipeline of pipelines) {
       for (let s = 1; s < pipeline.length; s++) {
         const stageTokens = RiskDetector.stripCommandWrappers(pipeline[s]);
         const stageExe = stageTokens[0]?.replace(/^.*[\\/]/, '').toLowerCase() || '';
         if (stageExe === 'sh' || stageExe === 'bash' || stageExe === 'zsh' || stageExe === 'dash' || stageExe === 'ksh') {
-          const upstreamTokens = RiskDetector.stripCommandWrappers(pipeline[s - 1]);
+          const upstreamTokens = RiskDetector.pipelineSource(pipeline, s);
           const upstreamExe = upstreamTokens[0]?.replace(/^.*[\\/]/, '').toLowerCase() || '';
           if (upstreamExe === 'curl' || upstreamExe === 'wget') {
             return {
@@ -1142,6 +1339,26 @@ export class RiskDetector {
           if (upstreamTokens.length > 1) {
             const pipedHit = RiskDetector.detectDangerousCommand(upstreamTokens.slice(1).join(' '), depth + 1);
             if (pipedHit) return pipedHit;
+          }
+          continue;
+        }
+        const stageInline = InlineScriptInspector.extractAll(stageTokens);
+        if (stageInline?.readsStdin) {
+          const upstreamTokens = RiskDetector.pipelineSource(pipeline, s);
+          const upstreamExe = upstreamTokens[0]?.replace(/^.*[\\/]/, '').toLowerCase() || '';
+          if (upstreamExe === 'curl' || upstreamExe === 'wget') {
+            return {
+              labelZh: `远程脚本直接管道执行 (curl/wget | ${stageExe})`,
+              labelEn: `Remote script piped directly to ${stageExe} (curl/wget | ${stageExe})`,
+              severity: 'critical',
+            };
+          }
+          if (stageInline.javascript) {
+            const printed = RiskDetector.extractPrintedStdin(upstreamTokens);
+            if (printed) {
+              const hit = RiskDetector.inspectInlineJsForDangerousCommand(printed, depth);
+              if (hit) return hit;
+            }
           }
         }
       }
@@ -1178,9 +1395,19 @@ export class RiskDetector {
         if (tokens.length === 0) continue;
 
         const joined = tokens.join(' ');
-        const stageHasKeyword = RiskDetector.DESTRUCTIVE_SQL_RE.test(joined);
-        const stageHasDbExec = RiskDetector.INLINE_SCRIPT_DB_EXEC_RE.test(joined);
+        const inline = InlineScriptInspector.extractAll(tokens);
         const exe = tokens[0].replace(/^.*[\\/]/, '').toLowerCase();
+        const printedUpstream = exe === 'echo' || exe === 'printf' ? RiskDetector.extractPrintedStdin(tokens) : null;
+        const scriptSourceText =
+          inline && inline.sources.length > 0 ? inline.sources.join('\n') : printedUpstream ?? joined;
+        const stageHasKeyword = RiskDetector.DESTRUCTIVE_SQL_RE.test(scriptSourceText);
+        const executable = InlineScriptInspector.executableText(
+          scriptSourceText,
+          Boolean(inline?.javascript) || ['node', 'nodejs', 'bun', 'deno', 'tsx', 'ts-node'].includes(exe)
+        );
+        const stageHasDbExec = RiskDetector.INLINE_SCRIPT_DB_EXEC_RE.test(executable) ||
+          (/\b(?:execSync|spawnSync|execFileSync|system|popen|run|call)\s*\(/.test(executable) &&
+            /\b(?:psql|mysql|mariadb|sqlite3|sqlcmd|duckdb)\b/.test(scriptSourceText));
 
         if ((exe === 'drop' || exe === 'truncate') && stageHasKeyword) {
           return true;
@@ -1191,9 +1418,18 @@ export class RiskDetector {
           const isScriptInfoOnly =
             args.length > 0 &&
             args.every((tok) => tok === '--version' || tok === '-V' || tok === '--help' || tok === '-h');
-          const hasInlineOrHereString = tokens.some(
-            (tok) => tok === '-c' || tok === '-e' || tok === '--eval' || tok === '<<<' || tok.startsWith('<<<')
-          );
+          const hasInlineOrHereString =
+            Boolean(inline && inline.sources.length > 0) ||
+            tokens.some(
+              (tok) =>
+                tok === '-c' ||
+                tok === '-e' ||
+                tok === '--eval' ||
+                tok === '-r' ||
+                tok === '<<<' ||
+                tok.startsWith('<<<') ||
+                tok === InlineScriptInspector.STDIN_MARKER
+            );
           if (
             !isScriptInfoOnly &&
             ((stageHasKeyword && hasInlineOrHereString && stageHasDbExec) ||
@@ -1675,10 +1911,16 @@ export class RiskDetector {
       const foundIdx = pipeStages.indexOf(rhd.stageTokensRef);
       const startIdx = foundIdx >= 0 ? foundIdx : 0;
       const inspectStageIndices = [startIdx];
-      const ownCleaned = RiskDetector.stripCommandWrappers(pipeStages[startIdx]);
-      const ownExe = ownCleaned[0]?.replace(/^.*[\\/]/, '').toLowerCase() || '';
-      if ((ownExe === 'cat' || ownExe === 'tee') && startIdx + 1 < pipeStages.length) {
-        inspectStageIndices.push(startIdx + 1);
+      let forwardIdx = startIdx;
+      while (forwardIdx + 1 < pipeStages.length) {
+        const curCleaned = RiskDetector.stripCommandWrappers(pipeStages[forwardIdx]);
+        const curExe = curCleaned[0]?.replace(/^.*[\\/]/, '').toLowerCase() || '';
+        if (curExe === 'tee' || (curExe === 'cat' && curCleaned.slice(1).every((arg) => arg.startsWith('-')))) {
+          forwardIdx += 1;
+          inspectStageIndices.push(forwardIdx);
+        } else {
+          break;
+        }
       }
       for (const sIdx of inspectStageIndices) {
         const stageCleaned = RiskDetector.stripCommandWrappers(pipeStages[sIdx]);
@@ -1694,7 +1936,7 @@ export class RiskDetector {
         } else if (RiskDetector.SQL_CLIENT_EXES.has(receiverExe)) {
           pipeStages[sIdx].push(rhd.body);
         } else if (RiskDetector.INLINE_SCRIPT_EXES.has(receiverExe)) {
-          pipeStages[sIdx].push('-c', rhd.body);
+          pipeStages[sIdx].push(InlineScriptInspector.STDIN_MARKER, rhd.body);
         }
       }
     }

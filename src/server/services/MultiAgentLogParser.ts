@@ -4,6 +4,7 @@ import path from 'node:path';
 import { getAgentCatalogItem } from '../../shared/agentCatalog.js';
 import { AgentProvider, SessionDailyBucket, SessionSummary } from '../../shared/types.js';
 import { FileScanHelper } from './FileScanHelper.js';
+import { AgentPaths } from './AgentPaths.js';
 import { PricingCalculator } from './PricingCalculator.js';
 import { SessionRiskTracker } from './SessionRiskTracker.js';
 
@@ -252,7 +253,6 @@ export class MultiAgentLogParser {
 
       if (typeof row.cwd === 'string' && row.cwd) projectPath = row.cwd;
       if (typeof row.sessionId === 'string' && row.sessionId) sessionId = row.sessionId;
-      if (typeof row.model === 'string' && row.model) model = row.model;
 
       // 提取消息体（兼容 { message: { role, content, usage } }、{ role, content }、Copilot { type: 'user.message', data }）
       const msgObj =
@@ -264,8 +264,17 @@ export class MultiAgentLogParser {
         (typeof row.role === 'string' ? row.role : '') ||
         (rowType === 'user.message' ? 'user' : rowType === 'assistant.message' ? 'assistant' : '');
 
-      if (typeof msgObj?.model === 'string' && msgObj.model) {
-        model = msgObj.model;
+      // 用量条目的模型识别独立于对话角色，兼容 model / modelId 及嵌套 message / data 字段
+      const rowModel =
+        (typeof msgObj?.model === 'string' && msgObj.model) ||
+        (typeof msgObj?.modelId === 'string' && msgObj.modelId) ||
+        (typeof dataObj?.model === 'string' && dataObj.model) ||
+        (typeof dataObj?.modelId === 'string' && dataObj.modelId) ||
+        (typeof row.model === 'string' && row.model) ||
+        (typeof row.modelId === 'string' && row.modelId) ||
+        '';
+      if (rowModel) {
+        model = rowModel;
       }
 
       const contentVal =
@@ -292,21 +301,14 @@ export class MultiAgentLogParser {
         reasoningTokens += parsedTokens.reasoning;
         peakContextTokens = Math.max(peakContextTokens, parsedTokens.uncachedInput + parsedTokens.cachedInput);
 
-        const stepCost = PricingCalculator.calculateRawCost(
+        const stepCost = MultiAgentLogParser.appendPricedUsage(
+          bucketMap,
           model,
-          parsedTokens.uncachedInput,
-          parsedTokens.cachedInput,
-          parsedTokens.output
+          parsedTokens,
+          ts || updatedAt || startedAt || new Date().toISOString()
         );
         totalCostUsd += stepCost.estimatedCostUsd;
         totalSavedUsd += stepCost.cacheSavedUsd;
-        FileScanHelper.appendDailyBucket(
-          bucketMap,
-          ts || updatedAt || startedAt || new Date().toISOString(),
-          parsedTokens.total,
-          stepCost.estimatedCostUsd,
-          stepCost.cacheSavedUsd
-        );
       }
 
       // 流式实时检测工具调用风险，不受工具调用总次数限制
@@ -530,10 +532,12 @@ export class MultiAgentLogParser {
       const topUsage = MultiAgentLogParser.extractUsageNumbers(
         root.usage ?? root.tokenUsage ?? root.token_usage ?? root.tokens ?? root.metrics
       );
-      let uncachedInput = topUsage.uncachedInput;
-      let cachedInput = topUsage.cachedInput;
-      let outputTokens = topUsage.output;
-      let reasoningTokens = topUsage.reasoning;
+      let uncachedInput = 0;
+      let cachedInput = 0;
+      let outputTokens = 0;
+      let reasoningTokens = 0;
+      let totalCostUsd = 0;
+      let totalSavedUsd = 0;
       // 顶层 usage 为多轮累计值，仅在子消息存在单步明细时提取真实峰值，否则在 finalizeSummary 按轮数折算
       let peakContextTokens = 0;
 
@@ -543,6 +547,14 @@ export class MultiAgentLogParser {
         for (const item of candidate as Array<Record<string, unknown>>) {
           if (!item || typeof item !== 'object') continue;
           const role = typeof item.role === 'string' ? item.role : '';
+          const itemMsg =
+            item.message && typeof item.message === 'object' && !Array.isArray(item.message)
+              ? (item.message as Record<string, unknown>)
+              : null;
+          const itemData =
+            item.data && typeof item.data === 'object' && !Array.isArray(item.data)
+              ? (item.data as Record<string, unknown>)
+              : null;
           const txt = MultiAgentLogParser.extractPlainText(item.content ?? item.message ?? item.text);
           if (role === 'user') {
             turnCount += 1;
@@ -550,33 +562,58 @@ export class MultiAgentLogParser {
             if (!firstPrompt && txt) firstPrompt = txt;
           } else if (role === 'assistant') {
             assistantChars += txt.length;
-            if (typeof item.model === 'string' && item.model) model = item.model;
           }
-          const stepU = MultiAgentLogParser.extractUsageNumbers(item.usage ?? item.tokens);
+          // 无 role 的 steps/events 条目也会携带独立 model/modelId，按条目模型独立计费
+          const itemModel =
+            (typeof itemMsg?.model === 'string' && itemMsg.model) ||
+            (typeof itemMsg?.modelId === 'string' && itemMsg.modelId) ||
+            (typeof itemData?.model === 'string' && itemData.model) ||
+            (typeof itemData?.modelId === 'string' && itemData.modelId) ||
+            (typeof item.model === 'string' && item.model) ||
+            (typeof item.modelId === 'string' && item.modelId) ||
+            '';
+          if (itemModel) {
+            model = itemModel;
+          }
+          const stepU = MultiAgentLogParser.extractUsageNumbers(
+            itemMsg?.usage ?? itemData?.usage ?? item.usage ?? item.tokens
+          );
+          const stepTs = MultiAgentLogParser.extractIsoTimestamp(item) || updatedAt || startedAt || new Date().toISOString();
           if (stepU.total > 0) {
             peakContextTokens = Math.max(peakContextTokens, stepU.uncachedInput + stepU.cachedInput);
-            if (topUsage.total === 0) {
-              uncachedInput += stepU.uncachedInput;
-              cachedInput += stepU.cachedInput;
-              outputTokens += stepU.output;
-              reasoningTokens += stepU.reasoning;
-            }
+            uncachedInput += stepU.uncachedInput;
+            cachedInput += stepU.cachedInput;
+            outputTokens += stepU.output;
+            reasoningTokens += stepU.reasoning;
+            const cost = MultiAgentLogParser.appendPricedUsage(bucketMap, model, stepU, stepTs);
+            totalCostUsd += cost.estimatedCostUsd;
+            totalSavedUsd += cost.cacheSavedUsd;
           }
-          MultiAgentLogParser.collectToolCallsFromRow(item, null, null, updatedAt, riskTracker);
+          MultiAgentLogParser.collectToolCallsFromRow(item, itemMsg, itemData, stepTs, riskTracker);
         }
         break;
       }
 
-      const cost = PricingCalculator.calculateRawCost(model, uncachedInput, cachedInput, outputTokens);
-      if (uncachedInput + cachedInput + outputTokens > 0) {
-        FileScanHelper.appendDailyBucket(
+      // 顶层累计值只补消息明细未覆盖的差额，不重复计费，也不覆盖已有日期和模型。
+      const missing = {
+        uncachedInput: Math.max(0, topUsage.uncachedInput - uncachedInput),
+        cachedInput: Math.max(0, topUsage.cachedInput - cachedInput),
+        output: Math.max(0, topUsage.output - outputTokens),
+      };
+      if (missing.uncachedInput + missing.cachedInput + missing.output > 0) {
+        const cost = MultiAgentLogParser.appendPricedUsage(
           bucketMap,
-          updatedAt || startedAt || new Date().toISOString(),
-          uncachedInput + cachedInput + outputTokens,
-          cost.estimatedCostUsd,
-          cost.cacheSavedUsd
+          model,
+          missing,
+          updatedAt || startedAt || new Date().toISOString()
         );
+        totalCostUsd += cost.estimatedCostUsd;
+        totalSavedUsd += cost.cacheSavedUsd;
+        uncachedInput += missing.uncachedInput;
+        cachedInput += missing.cachedInput;
+        outputTokens += missing.output;
       }
+      reasoningTokens = Math.max(reasoningTokens, topUsage.reasoning);
 
       return this.finalizeSummary({
         provider,
@@ -594,8 +631,8 @@ export class MultiAgentLogParser {
         outputTokens,
         reasoningTokens,
         peakContextTokens,
-        totalCostUsd: cost.estimatedCostUsd,
-        totalSavedUsd: cost.cacheSavedUsd,
+        totalCostUsd,
+        totalSavedUsd,
         userCharCount: userChars,
         assistantCharCount: assistantChars,
         bucketMap,
@@ -604,6 +641,21 @@ export class MultiAgentLogParser {
     } catch {
       return null;
     }
+  }
+
+  /** JSON 与 JSONL 共用单条用量定价及按日归集，避免会话最后一个模型覆盖历史。 */
+  private static appendPricedUsage(
+    buckets: Map<string, SessionDailyBucket>,
+    model: string,
+    usage: { uncachedInput: number; cachedInput: number; output: number },
+    timestamp: string
+  ) {
+    const cost = PricingCalculator.calculateRawCost(model, usage.uncachedInput, usage.cachedInput, usage.output);
+    FileScanHelper.appendDailyBucket(
+      buckets, timestamp, usage.uncachedInput + usage.cachedInput + usage.output,
+      cost.estimatedCostUsd, cost.cacheSavedUsd
+    );
+    return cost;
   }
 
   /**
@@ -786,7 +838,7 @@ export class MultiAgentLogParser {
       case 'claude':
         return [path.join(this.homeDir, '.claude'), path.join(this.homeDir, '.openclaude')];
       case 'codex':
-        return [process.env.CODEX_HOME?.trim() || path.join(this.homeDir, '.codex')];
+        return [AgentPaths.codexHome(this.homeDir)];
       case 'antigravity':
         return [path.join(this.homeDir, '.gemini')];
       case 'cursor':

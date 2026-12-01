@@ -9,6 +9,7 @@ import {
 } from '../../shared/agentCatalog.js';
 import { HookTargetStatus } from '../../shared/types.js';
 import { FirewallService } from './FirewallService.js';
+import { AgentPaths } from './AgentPaths.js';
 
 export type HookInstallTarget = HookSupportedProvider;
 
@@ -368,8 +369,9 @@ export class HookInstallerService {
   private getTargetPaths(target: HookInstallTarget): { dirPath: string; configFile: string; displayPath: string } {
     switch (target) {
       case 'codex': {
-        const dirPath = path.join(this.homeDir, '.codex');
-        return { dirPath, configFile: path.join(dirPath, 'hooks.json'), displayPath: '~/.codex/hooks.json' };
+        const dirPath = AgentPaths.codexHome(this.homeDir);
+        const configFile = path.join(dirPath, 'hooks.json');
+        return { dirPath, configFile, displayPath: dirPath === path.join(this.homeDir, '.codex') ? '~/.codex/hooks.json' : configFile };
       }
       case 'codebuddy': {
         const dirPath = path.join(this.homeDir, '.codebuddy');

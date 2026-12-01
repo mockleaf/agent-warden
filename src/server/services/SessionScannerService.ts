@@ -19,6 +19,7 @@ import {
   SessionSummary,
 } from '../../shared/types.js';
 import { AntigravityLogParser } from './AntigravityLogParser.js';
+import { AgentPaths } from './AgentPaths.js';
 import { ClaudeLogParser } from './ClaudeLogParser.js';
 import { CodexLogParser, CodexRawSession } from './CodexLogParser.js';
 import { CodexSessionAssembler } from './CodexSessionAssembler.js';
@@ -72,6 +73,7 @@ export class SessionScannerService {
   private readonly sqliteParser: SqliteSessionParser;
   private readonly multiAgentParser: MultiAgentLogParser;
   private readonly fileCache = new Map<string, CachedFileEntry>();
+  private readonly oversizedSessionFiles = new Set<string>();
   private lastScanState: {
     scannedAtMs: number;
     scanConfigKey: string;
@@ -93,10 +95,7 @@ export class SessionScannerService {
     const hasCustomInjectedParsers = Boolean(codexParser || claudeParser || antigravityParser);
     const resolvedHome =
       homeDir ?? (hasCustomInjectedParsers ? path.join(os.tmpdir(), '__warden_isolated_test_home__') : os.homedir());
-    const codexRoot =
-      homeDir === undefined && !hasCustomInjectedParsers && process.env.CODEX_HOME?.trim()
-        ? process.env.CODEX_HOME.trim()
-        : path.join(resolvedHome, '.codex');
+    const codexRoot = AgentPaths.codexHome(resolvedHome, homeDir === undefined && !hasCustomInjectedParsers);
     this.codexParser = codexParser ?? new CodexLogParser(codexRoot);
     this.claudeParser =
       claudeParser ??
@@ -185,6 +184,7 @@ export class SessionScannerService {
     hookSnippets: DashboardSnapshot['hookSnippets']
   ): DashboardSnapshot {
     const startMs = Date.now();
+    this.oversizedSessionFiles.clear();
     const pricingVersion = PricingCalculator.refreshOverrides();
     const disabledSet = new Set<AgentProvider>(policy.disabledProviders ?? []);
     const sessions: SessionSummary[] = [];
@@ -361,6 +361,11 @@ export class SessionScannerService {
         `${stat.mtimeMs}:${stat.size}|${sidecarStat ? `${sidecarStat.mtimeMs}:${sidecarStat.size}` : 'none'}`;
 
       const cached = this.fileCache.get(cacheKey);
+      if (filePath.toLowerCase().endsWith('.json') && FileScanHelper.exceedsJsonReadLimit(stat.size)) {
+        this.oversizedSessionFiles.add(filePath);
+        // 不覆盖最后一份有效摘要；冷启动无缓存时也通过快照明确提示统计缺失。
+        return cached?.value ? { ...(cached.value as T), usageTruncated: true } : null;
+      }
       if (
         cached &&
         cached.signature === signature &&
@@ -662,6 +667,7 @@ export class SessionScannerService {
     return {
       scannedAt: new Date().toISOString(),
       scanDurationMs,
+      oversizedSessionFiles: [...this.oversizedSessionFiles],
       totals: {
         sessionCount: sessions.length,
         activeSessionCount,

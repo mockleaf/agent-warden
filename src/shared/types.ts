@@ -244,6 +244,8 @@ export interface OverviewWindowSummary {
 export interface DashboardSnapshot {
   scannedAt: string;
   scanDurationMs: number;
+  /** 超过 JSON 读取上限的会话；若有缓存，统计保留上次成功读取的结果。 */
+  oversizedSessionFiles?: string[];
   totals: {
     sessionCount: number;
     activeSessionCount: number;

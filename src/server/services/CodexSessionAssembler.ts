@@ -105,14 +105,30 @@ export class CodexSessionAssembler {
         );
       }
 
+      // 跨文件合并时同时核对 dedupKey 与 coveredByKeys（新旧混合拆分后的覆盖关系），当前文件处理完再统一写入树级 seenUsage，避免同文件内 remainder 与 matched 互吞
+      const seenInCurrentFile = new Set<string>();
+      const fileCommitKeys: string[] = [];
       for (const u of raw.usages) {
-        if (seenUsage.has(u.dedupKey)) continue;
-        seenUsage.add(u.dedupKey);
+        if (
+          seenInCurrentFile.has(u.dedupKey) ||
+          seenUsage.has(u.dedupKey) ||
+          u.coveredByKeys?.some((legacyKey) => seenUsage.has(legacyKey))
+        ) {
+          continue;
+        }
+        seenInCurrentFile.add(u.dedupKey);
+        fileCommitKeys.push(u.dedupKey);
+        if (u.coveredByKeys) {
+          fileCommitKeys.push(...u.coveredByKeys);
+        }
         input += u.input;
         cached += u.cached;
         output += u.output;
         reasoning += u.reasoning;
         addBucket(u.timestamp || raw.updatedAt, u.model || raw.model, u.input, u.cached, u.output);
+      }
+      for (const k of fileCommitKeys) {
+        seenUsage.add(k);
       }
 
       const ownCalls: ToolCallSample[] = raw.toolCalls.filter((c) => {

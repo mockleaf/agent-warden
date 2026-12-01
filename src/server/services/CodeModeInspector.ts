@@ -33,12 +33,21 @@ interface JsToken {
 
 type ModuleKind = 'tools' | 'child_process' | 'fs' | 'vm' | 'module' | 'dynamic_mod';
 
+interface DynamicMemberSource {
+  modKind: ModuleKind | 'global';
+  keyTokens: JsToken[];
+}
+
 interface FnAliasEntry {
+  /** 计算属性可能指向多个方法，保留每个候选的操作类型和参数语义。 */
+  alternatives?: FnAliasEntry[];
   kind: 'shell' | 'file' | 'patch';
   methodName: string;
   isWriteStdin: boolean;
   forceUnresolved?: boolean;
   preBoundArgGroups?: JsToken[][];
+  /** 闭包或循环内的动态下标成员访问，需在执行期按最新变量集合重算方法候选。 */
+  dynamicMember?: DynamicMemberSource;
 }
 
 interface InheritedScopeContext {
@@ -53,6 +62,7 @@ interface InheritedScopeContext {
 }
 
 interface ResolvedCallMatch {
+  alternatives?: ResolvedCallMatch[];
   kind: 'shell' | 'file' | 'patch';
   methodName: string;
   openParenIdx: number;
@@ -61,6 +71,7 @@ interface ResolvedCallMatch {
   isWriteStdin: boolean;
   forceUnresolved?: boolean;
   callWrapper?: 'direct' | 'call' | 'apply';
+  dynamicMember?: DynamicMemberSource;
 }
 
 interface DeferredClosureCheck {
@@ -70,6 +81,8 @@ interface DeferredClosureCheck {
   isWriteStdin: boolean;
   forceUnresolved?: boolean;
   callWrapper?: 'direct' | 'call' | 'apply';
+  dynamicMember?: DynamicMemberSource;
+  isBareRef?: boolean;
   localShadowedVars: ReadonlySet<string>;
 }
 
@@ -84,6 +97,8 @@ interface LoopBackEdgeFrame {
     isWriteStdin: boolean;
     forceUnresolved?: boolean;
     callWrapper?: 'direct' | 'call' | 'apply';
+    dynamicMember?: DynamicMemberSource;
+    isBareRef?: boolean;
     preCallEnv: Map<string, EvaluatedExpr>;
     shadowedVars: Set<string>;
   }>;
@@ -396,6 +411,12 @@ export class CodeModeInspector {
       hasUnresolvedDynamicFileAccess = true;
     }
 
+    const markUnresolvedCall = (call: FnAliasEntry) => {
+      const kind = CodeModeInspector.unresolvedReferenceKind(call);
+      if (kind === 'shell' || kind === 'both') hasUnresolvedDynamicExec = true;
+      if (kind !== 'shell') hasUnresolvedDynamicFileAccess = true;
+    };
+
     const tokens = CodeModeInspector.tokenizeJs(rawCode);
     const seqEnv = new Map<string, EvaluatedExpr>(inherited ? inherited.env.entries() : []);
     const allTimeEnv = new Map<string, EvaluatedExpr>(inherited ? inherited.env.entries() : []);
@@ -422,6 +443,9 @@ export class CodeModeInspector {
     const fnAliases = new Map<string, FnAliasEntry>(inherited ? inherited.fnAliases.entries() : []);
     const consumedRefTokenIndices = new Set<number>();
     const safeReadObjArrTokenIndices = new Set<number>();
+    const safeModuleRefTokens = new Set<JsToken>();
+    const inferredModuleParams = new Set<JsToken>();
+    const moduleShadowRestores = new Map<number, Map<string, ModuleKind | undefined>>();
     const typeOnlyTokenIndices = new Set<number>();
     const deferredClosures: DeferredClosureCheck[] = [];
 
@@ -690,8 +714,14 @@ export class CodeModeInspector {
     let parenBracketDepth = 0;
     const braceKindStack: BraceKind[] = [];
     const braceEntryPBDepthStack: number[] = [];
-    const functionScopes: Array<{ braceDepthAtEntry?: number; endTokenIdx?: number; params: Set<string> }> = [];
-    let pendingFunctionParams: { params: Set<string>; minBraceIdx: number } | null = null;
+    const functionScopes: Array<{
+      braceDepthAtEntry?: number;
+      closeTokenIdx?: number;
+      endTokenIdx?: number;
+      params: Set<string>;
+      moduleParams?: Set<string>;
+    }> = [];
+    let pendingFunctionParams: { params: Set<string>; moduleParams?: Set<string>; minBraceIdx: number } | null = null;
     const loopScopes: Array<{
       braceDepthAtEntry?: number;
       endStmtIdx?: number;
@@ -740,6 +770,14 @@ export class CodeModeInspector {
 
     const closeIndexOf = (openIdx: number): number =>
       matchingClose[openIdx] >= 0 ? matchingClose[openIdx] : tokens.length;
+
+    const bindingScopeEnds = new Int32Array(tokens.length).fill(tokens.length);
+    const bindingScopeStack: number[] = [];
+    for (let k = 0; k < tokens.length; k++) {
+      if (tokens[k].value === '{' && tokens[k].braceKind !== 'object') bindingScopeStack.push(closeIndexOf(k));
+      bindingScopeEnds[k] = bindingScopeStack.at(-1) ?? tokens.length;
+      if (bindingScopeStack.at(-1) === k) bindingScopeStack.pop();
+    }
 
     // 预解析顶层 ESM import / export { ... } 声明，并将导入导出子句标记进 consumedRefTokenIndices 以防被误判为裸回调
     for (let p = 0; p < tokens.length; p++) {
@@ -958,6 +996,132 @@ export class CodeModeInspector {
       }
     }
 
+    const shadowModuleBinding = (name: string, restoreAt: number, nextMod?: ModuleKind) => {
+      if (restoreAt < tokens.length) {
+        const saved = moduleShadowRestores.get(restoreAt) ?? new Map<string, ModuleKind | undefined>();
+        if (!saved.has(name)) saved.set(name, moduleAliases.get(name));
+        moduleShadowRestores.set(restoreAt, saved);
+      }
+      if (nextMod) moduleAliases.set(name, nextMod);
+      else moduleAliases.delete(name);
+    };
+
+    /** 统一在循环回边与闭包收敛时按运行期变量环境重算动态方法名与调用参数。 */
+    const processDeferredCall = (
+      dc: {
+        kind: 'shell' | 'file' | 'patch';
+        methodName: string;
+        argTokens: JsToken[];
+        isWriteStdin: boolean;
+        forceUnresolved?: boolean;
+        callWrapper?: 'direct' | 'call' | 'apply';
+        dynamicMember?: DynamicMemberSource;
+        isBareRef?: boolean;
+      },
+      lookup: (name: string) => EvaluatedExpr,
+      evalEnv: Map<string, EvaluatedExpr>
+    ) => {
+      if (dc.dynamicMember) {
+        const { modKind, keyTokens } = dc.dynamicMember;
+        const ev = CodeModeInspector.evaluateExprTokens(keyTokens, lookup);
+        const hasUnknown = ev.hasUnknownPart || ev.values.length === 0;
+
+        // 闭包/循环内变化的方法名可能在后续迭代或调用前切换为 eval / Function / vm.runIn*
+        const isEvalLike =
+          (modKind === 'global' && (ev.values.includes('eval') || ev.values.includes('Function'))) ||
+          (modKind === 'vm' && (ev.values.some((n) => CodeModeInspector.isVmExecMethodName(n)) || hasUnknown));
+        if (isEvalLike) {
+          if (dc.isBareRef) {
+            hasUnresolvedDynamicExec = true;
+            hasUnresolvedDynamicFileAccess = true;
+          } else {
+            let evalGroups = CodeModeInspector.splitTopLevelTokens(dc.argTokens, ',').filter((g) => g.length > 0);
+            if (dc.callWrapper === 'call') {
+              evalGroups = evalGroups.slice(1);
+            } else if (dc.callWrapper === 'apply') {
+              const applyArr = evalGroups[1] ?? [];
+              if (
+                applyArr.length >= 2 &&
+                applyArr[0].value === '[' &&
+                CodeModeInspector.findMatchingBracketOrBrace(applyArr, 0) === applyArr.length - 1
+              ) {
+                evalGroups = CodeModeInspector.splitTopLevelTokens(applyArr.slice(1, -1), ',').filter(
+                  (g) => g.length > 0
+                );
+              } else {
+                hasUnresolvedDynamicExec = true;
+                hasUnresolvedDynamicFileAccess = true;
+                evalGroups = [];
+              }
+            }
+            if (hasUnknown || dc.forceUnresolved) {
+              hasUnresolvedDynamicExec = true;
+              hasUnresolvedDynamicFileAccess = true;
+            }
+            const targetCodeArg =
+              modKind === 'global' && ev.values.includes('Function')
+                ? evalGroups[evalGroups.length - 1]
+                : evalGroups[0];
+            if (targetCodeArg && targetCodeArg.length > 0) {
+              const evCode = CodeModeInspector.evaluateExprTokens(targetCodeArg, lookup);
+              for (const codeStr of evCode.values) scheduleNestedCode(codeStr, evalEnv);
+              if (evCode.hasUnknownPart || evCode.values.length === 0) {
+                hasUnresolvedDynamicExec = true;
+                hasUnresolvedDynamicFileAccess = true;
+              }
+            }
+          }
+        }
+
+        if (modKind === 'vm' || modKind === 'module') return;
+
+        const rawCandidates: Array<FnAliasEntry | null> =
+          modKind === 'global'
+            ? ev.values.map(CodeModeInspector.classifyStandaloneFnName)
+            : ev.values.map(CodeModeInspector.classifyMethod);
+        if (hasUnknown && (modKind === 'global' ? rawCandidates.some(Boolean) : modKind !== 'dynamic_mod')) {
+          rawCandidates.push(CodeModeInspector.makeDynamicMethodCandidate(modKind));
+        }
+        const merged = CodeModeInspector.mergeFunctionCandidates(rawCandidates);
+        if (!merged) return;
+
+        const candidates = [merged, ...(merged.alternatives ?? [])];
+        for (const cand of candidates) {
+          if (dc.isBareRef || cand.forceUnresolved || dc.forceUnresolved) {
+            markUnresolvedCall(cand);
+          }
+          if (!dc.isBareRef) {
+            processResolvedCall(
+              cand.kind,
+              cand.methodName,
+              dc.argTokens,
+              cand.isWriteStdin,
+              lookup,
+              dc.callWrapper ?? 'direct',
+              false
+            );
+          }
+        }
+        return;
+      }
+
+      if (dc.methodName === '__deferred_noop__') return;
+      if (dc.isBareRef || dc.forceUnresolved) {
+        markUnresolvedCall(dc);
+      }
+      if (!dc.isBareRef) {
+        processResolvedCall(
+          dc.kind,
+          dc.methodName,
+          dc.argTokens,
+          dc.isWriteStdin,
+          lookup,
+          dc.callWrapper ?? 'direct',
+          false
+        );
+      }
+    };
+
     const recordLoopMutation = (varName: string, evaluated: EvaluatedExpr) => {
       for (const frame of activeLoopFrames) {
         mergeIntoMap(frame.mutatedInLoop, varName, evaluated);
@@ -974,10 +1138,6 @@ export class CodeModeInspector {
         return;
       }
       for (const dc of poppedFrame.deferredCalls) {
-        if (dc.forceUnresolved) {
-          if (dc.kind === 'shell') hasUnresolvedDynamicExec = true;
-          else hasUnresolvedDynamicFileAccess = true;
-        }
         const loopLookup = (name: string): EvaluatedExpr => {
           if (dc.shadowedVars.has(name)) {
             return { values: [], hasUnknownPart: true };
@@ -993,15 +1153,11 @@ export class CodeModeInspector {
           }
           return mut ?? pre ?? { values: [], hasUnknownPart: true };
         };
-        processResolvedCall(
-          dc.kind,
-          dc.methodName,
-          dc.argTokens,
-          dc.isWriteStdin,
-          loopLookup,
-          dc.callWrapper ?? 'direct',
-          false
-        );
+        const mergedLoopEnv = new Map(dc.preCallEnv);
+        for (const [k, v] of poppedFrame.mutatedInLoop.entries()) {
+          mergeIntoMap(mergedLoopEnv, k, v);
+        }
+        processDeferredCall(dc, loopLookup, mergedLoopEnv);
       }
     };
 
@@ -1023,6 +1179,10 @@ export class CodeModeInspector {
     };
 
     for (let i = 0; i < tokens.length; i++) {
+      for (const [name, previous] of moduleShadowRestores.get(i) ?? []) {
+        if (previous) moduleAliases.set(name, previous);
+        else moduleAliases.delete(name);
+      }
       while (
         functionScopes.length > 0 &&
         functionScopes[functionScopes.length - 1].endTokenIdx !== undefined &&
@@ -1051,9 +1211,16 @@ export class CodeModeInspector {
       }
 
       const inFunction = functionScopes.length > 0;
+      const deferDynamicMethod = inFunction || activeLoopFrames.length > 0;
+      const enclosingFunctionEnd =
+        functionScopes.length > 0
+          ? (functionScopes[functionScopes.length - 1].closeTokenIdx ??
+              functionScopes[functionScopes.length - 1].endTokenIdx ??
+              tokens.length)
+          : tokens.length;
       const activeShadowedParams = new Set<string>();
       for (const sc of functionScopes) {
-        for (const p of sc.params) activeShadowedParams.add(p);
+        for (const p of sc.params) if (!sc.moduleParams?.has(p)) activeShadowedParams.add(p);
       }
 
       const seqLookup = (name: string): EvaluatedExpr => {
@@ -1104,6 +1271,7 @@ export class CodeModeInspector {
               }
               if (tokens[cbIdx]?.type === 'ident' && tokens[cbIdx + 1]?.value === '=>') {
                 moduleAliases.set(tokens[cbIdx].value, modKind);
+                inferredModuleParams.add(tokens[cbIdx]);
                 consumedRefTokenIndices.add(cbIdx);
               } else {
                 let paramOpen = -1;
@@ -1135,6 +1303,7 @@ export class CodeModeInspector {
                   const firstParam = CodeModeInspector.splitTopLevelTokens(tokens.slice(paramOpen + 1, paramClose), ',')[0] ?? [];
                   if (firstParam.length >= 1 && firstParam[0].type === 'ident') {
                     moduleAliases.set(firstParam[0].value, modKind);
+                    inferredModuleParams.add(firstParam[0]);
                   } else if (
                     firstParam.length >= 2 &&
                     firstParam[0].value === '{' &&
@@ -1176,6 +1345,7 @@ export class CodeModeInspector {
           if (fnBodyRes.bodyBraceIdx > closeIdx) {
             pendingFunctionParams = {
               params: CodeModeInspector.extractParamNames(tokens.slice(pIdx + 1, closeIdx)),
+              moduleParams: new Set(tokens.slice(pIdx + 1, closeIdx).filter((t) => inferredModuleParams.has(t)).map((t) => t.value)),
               minBraceIdx: fnBodyRes.bodyBraceIdx,
             };
           }
@@ -1184,12 +1354,14 @@ export class CodeModeInspector {
         const closeIdx = closeIndexOf(i + 1);
         CodeModeInspector.markBindingPatternLhsConsumed(tokens, i + 2, closeIdx, closeIndexOf, consumedRefTokenIndices);
         const catchVars = CodeModeInspector.extractParamNames(tokens.slice(i + 2, closeIdx));
+        const catchRestoreAt = tokens[closeIdx + 1]?.value === '{' ? closeIndexOf(closeIdx + 1) : tokens.length;
         const saved = new Map<string, EvaluatedExpr | undefined>();
         for (const v of catchVars) {
           saved.set(v, seqEnv.get(v));
           const unk: EvaluatedExpr = { values: [], hasUnknownPart: true };
           seqEnv.set(v, unk);
           mergeIntoMap(allTimeEnv, v, unk);
+          shadowModuleBinding(v, catchRestoreAt);
         }
         pendingLoopScope = { saved, minBraceIdx: closeIdx + 1 };
       } else if (tok.type === 'ident' && tok.value === 'while' && tokens[i + 1]?.value === '(') {
@@ -1269,11 +1441,25 @@ export class CodeModeInspector {
               };
             }
           }
+          const forDeclKw =
+            lhsTokens[0]?.type === 'ident' &&
+            (lhsTokens[0].value === 'const' || lhsTokens[0].value === 'let' || lhsTokens[0].value === 'var')
+              ? lhsTokens[0].value
+              : '';
+          const forBodyRestoreAt =
+            forDeclKw === 'var'
+              ? enclosingFunctionEnd
+              : tokens[closeParenIdx + 1]?.value === '{'
+                ? closeIndexOf(closeParenIdx + 1)
+                : CodeModeInspector.findAssignmentEnd(tokens, closeParenIdx + 1) + 1;
           const saved = new Map<string, EvaluatedExpr | undefined>();
           for (const v of loopVars) {
             saved.set(v, seqEnv.get(v));
             seqEnv.set(v, iterVal);
             mergeIntoMap(allTimeEnv, v, iterVal);
+            if (forDeclKw) {
+              shadowModuleBinding(v, forBodyRestoreAt);
+            }
           }
           if (tokens[closeParenIdx + 1]?.value === '{') {
             pendingLoopScope = { saved, minBraceIdx: closeParenIdx + 1 };
@@ -1283,23 +1469,28 @@ export class CodeModeInspector {
           }
         }
       } else if (tok.type === 'punct' && tok.value === '=>') {
+        const moduleParams = new Set<string>();
         const params = new Set<string>();
         const closeArrowParen = CodeModeInspector.findArrowParamCloseParen(tokens, i, matchingOpen);
         if (closeArrowParen >= 0) {
           const openIdx = matchingOpen[closeArrowParen];
           if (openIdx >= 0) {
+            for (const token of tokens.slice(openIdx + 1, closeArrowParen)) {
+              if (inferredModuleParams.has(token)) moduleParams.add(token.value);
+            }
             for (const p of CodeModeInspector.extractParamNames(tokens.slice(openIdx + 1, closeArrowParen))) {
               params.add(p);
             }
           }
         } else if (tokens[i - 1]?.type === 'ident' && tokens[i - 2]?.value !== ':') {
           params.add(tokens[i - 1].value);
+          if (inferredModuleParams.has(tokens[i - 1])) moduleParams.add(tokens[i - 1].value);
         }
         if (tokens[i + 1]?.type === 'punct' && tokens[i + 1].value === '{') {
-          pendingFunctionParams = { params, minBraceIdx: i + 1 };
+          pendingFunctionParams = { params, moduleParams, minBraceIdx: i + 1 };
         } else {
           const arrowEnd = CodeModeInspector.findAssignmentEnd(tokens, i + 1);
-          functionScopes.push({ endTokenIdx: arrowEnd, params });
+          functionScopes.push({ endTokenIdx: arrowEnd, params, moduleParams });
         }
       }
 
@@ -1308,7 +1499,12 @@ export class CodeModeInspector {
         braceKindStack.push(tok.braceKind ?? 'block');
         braceEntryPBDepthStack.push(parenBracketDepth);
         if (pendingFunctionParams && i >= pendingFunctionParams.minBraceIdx) {
-          functionScopes.push({ braceDepthAtEntry: braceDepth, params: pendingFunctionParams.params });
+          functionScopes.push({
+            braceDepthAtEntry: braceDepth,
+            closeTokenIdx: closeIndexOf(i),
+            params: pendingFunctionParams.params,
+            moduleParams: pendingFunctionParams.moduleParams,
+          });
           pendingFunctionParams = null;
         }
         if (pendingLoopBackEdgeMinBrace !== null && i >= pendingLoopBackEdgeMinBrace) {
@@ -1347,6 +1543,7 @@ export class CodeModeInspector {
           const rhsTokens = tokens.slice(destructEqIdx + 1, rhsEnd);
           const rhsMod = CodeModeInspector.resolveModuleSource(rhsTokens, moduleAliases, requireFnAliases, seqLookup);
           if (rhsMod) {
+            for (const token of rhsTokens) safeModuleRefTokens.add(token);
             CodeModeInspector.registerDestructuredModuleFns(
               patternTokens,
               rhsMod,
@@ -1354,7 +1551,8 @@ export class CodeModeInspector {
               moduleAliases,
               createRequireAliases,
               vmExecFnAliases,
-              seqLookup
+              seqLookup,
+              deferDynamicMethod
             );
           }
           const applyIdx = Math.max(destructEqIdx, rhsEnd - 1);
@@ -1552,6 +1750,7 @@ export class CodeModeInspector {
               );
               if (copiedMod) {
                 moduleAliases.set(firstTarget.value, copiedMod);
+                for (const token of assignArgs[aIdx]) safeModuleRefTokens.add(token);
                 break;
               }
             }
@@ -1589,8 +1788,19 @@ export class CodeModeInspector {
             } else {
               localUserDefinedNames.add(tok.value);
               consumedRefTokenIndices.add(i);
+              const restoreAt = tokens[i - 1].value === 'var' ? enclosingFunctionEnd : bindingScopeEnds[i];
+              shadowModuleBinding(tok.value, restoreAt);
             }
           }
+        } else if (
+          isDeclVarLead &&
+          (tokens[i + 1]?.value === ';' || tokens[i + 1]?.value === ',' || tokens[i + 1]?.hasNewlineBefore)
+        ) {
+          // 无初始化局部声明（如 let module;）同样遮蔽同名内置模块别名，避免后续读取被误判为模块逃逸
+          localUserDefinedNames.add(tok.value);
+          consumedRefTokenIndices.add(i);
+          const restoreAt = tokens[i - 1].value === 'var' ? enclosingFunctionEnd : bindingScopeEnds[i];
+          shadowModuleBinding(tok.value, restoreAt);
         }
       }
       if (varOpIdx >= 0) {
@@ -1646,7 +1856,8 @@ export class CodeModeInspector {
                   requireFnAliases,
                   localUserDefinedNames,
                   activeShadowedParams,
-                  seqLookup
+                  seqLookup,
+                  deferDynamicMethod
                 );
           const isCreatedRequire =
             isObjLit || isArrLit
@@ -1680,14 +1891,24 @@ export class CodeModeInspector {
             (rhsTokens[0]?.value === 'function' ||
               (rhsTokens[0]?.value === 'async' && rhsTokens[1]?.value === 'function') ||
               CodeModeInspector.findTopLevelPunct(rhsTokens, '=>') >= 0);
-          if ((fnAlias && !fnAlias.preBoundArgGroups?.length) || dynEvalRefKind) {
+          if (modKind || fnAlias || dynEvalRefKind) {
             for (let idxMark = rhsStart; idxMark < rhsEnd; idxMark++) {
               consumedRefTokenIndices.add(idxMark);
             }
           }
 
+          const declKeyword = isDeclVar ? tokens[i - 1].value : '';
+          const declRestoreAt = declKeyword === 'var' ? enclosingFunctionEnd : bindingScopeEnds[i];
           for (const targetVar of chainVars) {
-            if (modKind) moduleAliases.set(targetVar, modKind);
+            // const/let 按块作用域恢复，var 按函数作用域恢复（普通代码块中的 var 离开花括号后继续有效）
+            const isDeclaredTarget = isDeclVar && targetVar === tok.value;
+            if (isDeclaredTarget) {
+              shadowModuleBinding(targetVar, declRestoreAt, modKind ?? undefined);
+            } else if (modKind) {
+              moduleAliases.set(targetVar, modKind);
+            } else if (!inFunction && braceDepth === 0) {
+              moduleAliases.delete(targetVar);
+            }
             if (isCreatedRequire) requireFnAliases.add(targetVar);
             if (fnAlias) fnAliases.set(targetVar, fnAlias);
             if (dynEvalRefKind === 'eval') evalAliases.add(targetVar);
@@ -1881,51 +2102,81 @@ export class CodeModeInspector {
               requireFnAliases,
               localUserDefinedNames,
               activeShadowedParams,
-              seqLookup
+              seqLookup,
+              deferDynamicMethod
             );
             if (resolvedRef) {
-              for (let idxMark = i; idxMark < closeReflect; idxMark++) {
-                consumedRefTokenIndices.add(idxMark);
-              }
-              if (resolvedRef.forceUnresolved) {
-                if (resolvedRef.kind === 'shell') hasUnresolvedDynamicExec = true;
-                else hasUnresolvedDynamicFileAccess = true;
-              }
               const synthArgs = [
                 ...(reflectGroups[1] ?? [{ type: 'ident', value: 'null' }]),
                 { type: 'punct', value: ',' } as JsToken,
                 ...(reflectGroups[2] ?? []),
               ];
-              if (inFunction) {
-                deferredClosures.push({
-                  kind: resolvedRef.kind,
-                  methodName: resolvedRef.methodName,
-                  argTokens: synthArgs,
-                  isWriteStdin: resolvedRef.isWriteStdin,
-                  forceUnresolved: resolvedRef.forceUnresolved,
-                  callWrapper: 'apply',
-                  localShadowedVars: new Set(activeShadowedParams),
-                });
-              } else if (activeLoopFrames.length > 0) {
-                activeLoopFrames[activeLoopFrames.length - 1].deferredCalls.push({
-                  kind: resolvedRef.kind,
-                  methodName: resolvedRef.methodName,
-                  argTokens: synthArgs,
-                  isWriteStdin: resolvedRef.isWriteStdin,
-                  forceUnresolved: resolvedRef.forceUnresolved,
-                  callWrapper: 'apply',
-                  preCallEnv: new Map(seqEnv),
-                  shadowedVars: new Set(activeShadowedParams),
-                });
+              for (let idxMark = i; idxMark < closeReflect; idxMark++) {
+                consumedRefTokenIndices.add(idxMark);
+              }
+              if (resolvedRef.dynamicMember && deferDynamicMethod) {
+                if (inFunction) {
+                  deferredClosures.push({
+                    kind: resolvedRef.kind,
+                    methodName: resolvedRef.methodName,
+                    argTokens: synthArgs,
+                    isWriteStdin: resolvedRef.isWriteStdin,
+                    forceUnresolved: false,
+                    callWrapper: 'apply',
+                    dynamicMember: resolvedRef.dynamicMember,
+                    localShadowedVars: new Set(activeShadowedParams),
+                  });
+                } else {
+                  activeLoopFrames[activeLoopFrames.length - 1].deferredCalls.push({
+                    kind: resolvedRef.kind,
+                    methodName: resolvedRef.methodName,
+                    argTokens: synthArgs,
+                    isWriteStdin: resolvedRef.isWriteStdin,
+                    forceUnresolved: false,
+                    callWrapper: 'apply',
+                    dynamicMember: resolvedRef.dynamicMember,
+                    preCallEnv: new Map(seqEnv),
+                    shadowedVars: new Set(activeShadowedParams),
+                  });
+                }
               } else {
-                processResolvedCall(
-                  resolvedRef.kind,
-                  resolvedRef.methodName,
-                  synthArgs,
-                  resolvedRef.isWriteStdin,
-                  seqLookup,
-                  'apply'
-                );
+                const candidates = [resolvedRef, ...(resolvedRef.alternatives ?? [])];
+                for (const candidateRef of candidates) {
+                  if (candidateRef.forceUnresolved) {
+                    markUnresolvedCall(candidateRef);
+                  }
+                  if (inFunction) {
+                    deferredClosures.push({
+                      kind: candidateRef.kind,
+                      methodName: candidateRef.methodName,
+                      argTokens: synthArgs,
+                      isWriteStdin: candidateRef.isWriteStdin,
+                      forceUnresolved: candidateRef.forceUnresolved,
+                      callWrapper: 'apply',
+                      localShadowedVars: new Set(activeShadowedParams),
+                    });
+                  } else if (activeLoopFrames.length > 0) {
+                    activeLoopFrames[activeLoopFrames.length - 1].deferredCalls.push({
+                      kind: candidateRef.kind,
+                      methodName: candidateRef.methodName,
+                      argTokens: synthArgs,
+                      isWriteStdin: candidateRef.isWriteStdin,
+                      forceUnresolved: candidateRef.forceUnresolved,
+                      callWrapper: 'apply',
+                      preCallEnv: new Map(seqEnv),
+                      shadowedVars: new Set(activeShadowedParams),
+                    });
+                  } else {
+                    processResolvedCall(
+                      candidateRef.kind,
+                      candidateRef.methodName,
+                      synthArgs,
+                      candidateRef.isWriteStdin,
+                      seqLookup,
+                      'apply'
+                    );
+                  }
+                }
               }
             }
           }
@@ -1942,90 +2193,102 @@ export class CodeModeInspector {
         localUserDefinedNames,
         activeShadowedParams,
         closeIndexOf,
-        seqLookup
+        seqLookup,
+        deferDynamicMethod
       );
       if (callInfo) {
-        const markEnd = callInfo.consumedEndIdx ?? callInfo.openParenIdx;
-        for (let idxMark = i; idxMark <= markEnd; idxMark++) {
-          consumedRefTokenIndices.add(idxMark);
-        }
-        if (callInfo.forceUnresolved) {
-          if (callInfo.kind === 'shell') hasUnresolvedDynamicExec = true;
-          else hasUnresolvedDynamicFileAccess = true;
-        }
-        const closeParen = closeIndexOf(callInfo.openParenIdx);
-        const argTokens = callInfo.overrideArgTokens ?? tokens.slice(callInfo.openParenIdx + 1, closeParen);
+        const candidates =
+          callInfo.dynamicMember && deferDynamicMethod ? [callInfo] : [callInfo, ...(callInfo.alternatives ?? [])];
+        for (const callCandidate of candidates) {
+          const markEnd = callCandidate.consumedEndIdx ?? callCandidate.openParenIdx;
+          for (let idxMark = i; idxMark <= markEnd; idxMark++) {
+            consumedRefTokenIndices.add(idxMark);
+          }
+          if (callCandidate.forceUnresolved && !callCandidate.dynamicMember) {
+            markUnresolvedCall(callCandidate);
+          }
+          const closeParen = closeIndexOf(callCandidate.openParenIdx);
+          const argTokens = callCandidate.overrideArgTokens ?? tokens.slice(callCandidate.openParenIdx + 1, closeParen);
 
-        // 标记被已知工具调用直接只读消费的顶层单标识符参数，避免误将其当成引用逃逸而污染
-        if (!callInfo.overrideArgTokens && callInfo.openParenIdx + 1 < closeParen) {
-          const wrapper = callInfo.callWrapper ?? 'direct';
-          if (wrapper === 'direct' || wrapper === 'call') {
-            const argRanges: Array<[number, number]> = [];
-            let pD = 0;
-            let bD = 0;
-            let cD = 0;
-            let segStart = callInfo.openParenIdx + 1;
-            for (let k = callInfo.openParenIdx + 1; k < closeParen; k++) {
-              const tk = tokens[k];
-              if (tk.type === 'punct') {
-                if (tk.value === '(') pD += 1;
-                else if (tk.value === ')') pD = Math.max(0, pD - 1);
-                else if (tk.value === '[') bD += 1;
-                else if (tk.value === ']') bD = Math.max(0, bD - 1);
-                else if (tk.value === '{') cD += 1;
-                else if (tk.value === '}') cD = Math.max(0, cD - 1);
-                else if (tk.value === ',' && pD === 0 && bD === 0 && cD === 0) {
-                  argRanges.push([segStart, k]);
-                  segStart = k + 1;
+          // 标记被已知工具调用直接只读消费的顶层单标识符参数，避免误将其当成引用逃逸而污染
+          if (!callCandidate.overrideArgTokens && callCandidate.openParenIdx + 1 < closeParen) {
+            const wrapper = callCandidate.callWrapper ?? 'direct';
+            if (wrapper === 'direct' || wrapper === 'call' || wrapper === 'apply') {
+              const argRanges: Array<[number, number]> = [];
+              let pD = 0;
+              let bD = 0;
+              let cD = 0;
+              let segStart = callCandidate.openParenIdx + 1;
+              for (let k = callCandidate.openParenIdx + 1; k < closeParen; k++) {
+                const tk = tokens[k];
+                if (tk.type === 'punct') {
+                  if (tk.value === '(') pD += 1;
+                  else if (tk.value === ')') pD = Math.max(0, pD - 1);
+                  else if (tk.value === '[') bD += 1;
+                  else if (tk.value === ']') bD = Math.max(0, bD - 1);
+                  else if (tk.value === '{') cD += 1;
+                  else if (tk.value === '}') cD = Math.max(0, cD - 1);
+                  else if (tk.value === ',' && pD === 0 && bD === 0 && cD === 0) {
+                    argRanges.push([segStart, k]);
+                    segStart = k + 1;
+                  }
+                }
+              }
+              argRanges.push([segStart, closeParen]);
+              if (wrapper !== 'direct' && argRanges[0]?.[1] - argRanges[0]?.[0] === 1) {
+                safeModuleRefTokens.add(tokens[argRanges[0][0]]);
+              }
+              const baseIdx = wrapper === 'direct' ? 0 : 1;
+              const firstRange = argRanges[baseIdx];
+              if (firstRange && firstRange[1] - firstRange[0] === 1 && tokens[firstRange[0]]?.type === 'ident') {
+                safeReadObjArrTokenIndices.add(firstRange[0]);
+              }
+              if (
+                callCandidate.kind === 'shell' &&
+                CodeModeInspector.SPAWN_ARRAY_ARG_METHODS.has(callCandidate.methodName)
+              ) {
+                const secondRange = argRanges[baseIdx + 1];
+                if (secondRange && secondRange[1] - secondRange[0] === 1 && tokens[secondRange[0]]?.type === 'ident') {
+                  safeReadObjArrTokenIndices.add(secondRange[0]);
                 }
               }
             }
-            argRanges.push([segStart, closeParen]);
-            const baseIdx = wrapper === 'call' ? 1 : 0;
-            const firstRange = argRanges[baseIdx];
-            if (firstRange && firstRange[1] - firstRange[0] === 1 && tokens[firstRange[0]]?.type === 'ident') {
-              safeReadObjArrTokenIndices.add(firstRange[0]);
-            }
-            if (callInfo.kind === 'shell' && CodeModeInspector.SPAWN_ARRAY_ARG_METHODS.has(callInfo.methodName)) {
-              const secondRange = argRanges[baseIdx + 1];
-              if (secondRange && secondRange[1] - secondRange[0] === 1 && tokens[secondRange[0]]?.type === 'ident') {
-                safeReadObjArrTokenIndices.add(secondRange[0]);
-              }
-            }
           }
-        }
 
-        if (inFunction) {
-          deferredClosures.push({
-            kind: callInfo.kind,
-            methodName: callInfo.methodName,
-            argTokens,
-            isWriteStdin: callInfo.isWriteStdin,
-            forceUnresolved: callInfo.forceUnresolved,
-            callWrapper: callInfo.callWrapper,
-            localShadowedVars: new Set(activeShadowedParams),
-          });
-        } else if (activeLoopFrames.length > 0) {
-          activeLoopFrames[activeLoopFrames.length - 1].deferredCalls.push({
-            kind: callInfo.kind,
-            methodName: callInfo.methodName,
-            argTokens,
-            isWriteStdin: callInfo.isWriteStdin,
-            forceUnresolved: callInfo.forceUnresolved,
-            callWrapper: callInfo.callWrapper,
-            preCallEnv: new Map(seqEnv),
-            shadowedVars: new Set(activeShadowedParams),
-          });
-        } else {
-          processResolvedCall(
-            callInfo.kind,
-            callInfo.methodName,
-            argTokens,
-            callInfo.isWriteStdin,
-            seqLookup,
-            callInfo.callWrapper ?? 'direct',
-            true
-          );
+          if (inFunction) {
+            deferredClosures.push({
+              kind: callCandidate.kind,
+              methodName: callCandidate.methodName,
+              argTokens,
+              isWriteStdin: callCandidate.isWriteStdin,
+              forceUnresolved: callCandidate.forceUnresolved,
+              callWrapper: callCandidate.callWrapper,
+              dynamicMember: callCandidate.dynamicMember,
+              localShadowedVars: new Set(activeShadowedParams),
+            });
+          } else if (activeLoopFrames.length > 0) {
+            activeLoopFrames[activeLoopFrames.length - 1].deferredCalls.push({
+              kind: callCandidate.kind,
+              methodName: callCandidate.methodName,
+              argTokens,
+              isWriteStdin: callCandidate.isWriteStdin,
+              forceUnresolved: callCandidate.forceUnresolved,
+              callWrapper: callCandidate.callWrapper,
+              dynamicMember: callCandidate.dynamicMember,
+              preCallEnv: new Map(seqEnv),
+              shadowedVars: new Set(activeShadowedParams),
+            });
+          } else {
+            processResolvedCall(
+              callCandidate.kind,
+              callCandidate.methodName,
+              argTokens,
+              callCandidate.isWriteStdin,
+              seqLookup,
+              callCandidate.callWrapper ?? 'direct',
+              true
+            );
+          }
         }
       } else if (!consumedRefTokenIndices.has(i)) {
         // 检测未直接调用的高阶函数传递与对象属性包裹逃逸（如 payloads.map(tools["exec_command"])、{ fn: eval }、{ exec_command }）
@@ -2041,10 +2304,34 @@ export class CodeModeInspector {
           activeShadowedParams,
           closeIndexOf,
           seqLookup,
-          directlyInEnclosingBrace && enclosingBraceKind === 'object'
+          directlyInEnclosingBrace && enclosingBraceKind === 'object',
+          deferDynamicMethod
         );
         if (bareRef) {
-          if (bareRef.kind === 'both') {
+          if (bareRef.kind === 'deferred' && bareRef.dynamicMember) {
+            if (inFunction) {
+              deferredClosures.push({
+                kind: 'file',
+                methodName: '__deferred_noop__',
+                argTokens: [],
+                isWriteStdin: false,
+                dynamicMember: bareRef.dynamicMember,
+                isBareRef: true,
+                localShadowedVars: new Set(activeShadowedParams),
+              });
+            } else if (activeLoopFrames.length > 0) {
+              activeLoopFrames[activeLoopFrames.length - 1].deferredCalls.push({
+                kind: 'file',
+                methodName: '__deferred_noop__',
+                argTokens: [],
+                isWriteStdin: false,
+                dynamicMember: bareRef.dynamicMember,
+                isBareRef: true,
+                preCallEnv: new Map(seqEnv),
+                shadowedVars: new Set(activeShadowedParams),
+              });
+            }
+          } else if (bareRef.kind === 'both') {
             hasUnresolvedDynamicExec = true;
             hasUnresolvedDynamicFileAccess = true;
           } else if (bareRef.kind === 'shell') {
@@ -2056,6 +2343,19 @@ export class CodeModeInspector {
             consumedRefTokenIndices.add(idxMark);
           }
         }
+      }
+
+      if (
+        tok.type === 'ident' && moduleAliases.has(tok.value) && moduleAliases.get(tok.value) !== 'dynamic_mod' &&
+        !consumedRefTokenIndices.has(i) && !safeModuleRefTokens.has(tok) && !paramTokenIndices.has(i) &&
+        !activeShadowedParams.has(tok.value) &&
+        !['.', '?.'].includes(tokens[i - 1]?.value) &&
+        !['.', '?.', '[', ':', '='].includes(tokens[i + 1]?.value) &&
+        !CodeModeInspector.isNonEscapingGuardContext(tokens, i, i + 1)
+      ) {
+        // fs 也包含递归删除，模块整体逃逸同时影响命令和文件防护。
+        hasUnresolvedDynamicExec = true;
+        hasUnresolvedDynamicFileAccess = true;
       }
 
       // 对象/数组引用逃逸污染传播：一旦赋值给其他别名、装入容器、传给辅助函数或取属性（非已知工具调用直接只读入参），立即标记 tainted
@@ -2105,27 +2405,15 @@ export class CodeModeInspector {
       }
     }
 
-    // 处理函数/闭包内部的调用（自由变量按全生命周期集合校验）
+    // 处理函数/闭包内部的调用（自由变量按全生命周期集合校验，并重算动态方法候选）
     for (const closureCall of deferredClosures) {
-      if (closureCall.forceUnresolved) {
-        if (closureCall.kind === 'shell') hasUnresolvedDynamicExec = true;
-        else hasUnresolvedDynamicFileAccess = true;
-      }
       const closureLookup = (name: string): EvaluatedExpr => {
         if (closureCall.localShadowedVars.has(name)) {
           return { values: [], hasUnknownPart: true };
         }
         return allTimeEnv.get(name) ?? { values: [], hasUnknownPart: true };
       };
-      processResolvedCall(
-        closureCall.kind,
-        closureCall.methodName,
-        closureCall.argTokens,
-        closureCall.isWriteStdin,
-        closureLookup,
-        closureCall.callWrapper ?? 'direct',
-        false
-      );
+      processDeferredCall(closureCall, closureLookup, allTimeEnv);
     }
 
     return {
@@ -2521,7 +2809,7 @@ export class CodeModeInspector {
     afterObjIdx: number,
     closeIndexOf?: (openIdx: number) => number,
     lookupVar?: (name: string) => EvaluatedExpr
-  ): { names: string[]; hasUnknownKey: boolean; nextIdx: number } | null {
+  ): { names: string[]; hasUnknownKey: boolean; nextIdx: number; dynamicKeyTokens?: JsToken[] } | null {
     const pos = CodeModeInspector.skipPostfixNonNullBangs(tokens, afterObjIdx);
     const tok = tokens[pos];
     if (!tok || tok.type !== 'punct') return null;
@@ -2551,10 +2839,12 @@ export class CodeModeInspector {
       if (keyTokens.length === 0) return null;
       const effectiveLookup = lookupVar ?? (() => ({ values: [], hasUnknownPart: true }));
       const ev = CodeModeInspector.evaluateExprTokens(keyTokens, effectiveLookup);
+      const isStaticStringKey = keyTokens.length === 1 && keyTokens[0].type === 'string';
       return {
         names: ev.values,
         hasUnknownKey: ev.hasUnknownPart || ev.values.length === 0,
         nextIdx: CodeModeInspector.skipPostfixNonNullBangs(tokens, closeBracketIdx + 1),
+        dynamicKeyTokens: isStaticStringKey ? undefined : keyTokens,
       };
     }
 
@@ -2567,7 +2857,7 @@ export class CodeModeInspector {
   private static splitTrailingMemberStep(
     rawToks: JsToken[],
     lookupVar?: (name: string) => EvaluatedExpr
-  ): { receiverTokens: JsToken[]; names: string[]; hasUnknownKey: boolean } | null {
+  ): { receiverTokens: JsToken[]; names: string[]; hasUnknownKey: boolean; dynamicKeyTokens?: JsToken[] } | null {
     const toks = CodeModeInspector.unwrapExprWrappers(rawToks);
     if (toks.length < 3) return null;
     const last = toks[toks.length - 1];
@@ -2599,10 +2889,12 @@ export class CodeModeInspector {
           if (keyTokens.length === 0) return null;
           const effectiveLookup = lookupVar ?? (() => ({ values: [], hasUnknownPart: true }));
           const ev = CodeModeInspector.evaluateExprTokens(keyTokens, effectiveLookup);
+          const isStaticStringKey = keyTokens.length === 1 && keyTokens[0].type === 'string';
           return {
             receiverTokens: CodeModeInspector.unwrapExprWrappers(toks.slice(0, recvEnd)),
             names: ev.values,
             hasUnknownKey: ev.hasUnknownPart || ev.values.length === 0,
+            dynamicKeyTokens: isStaticStringKey ? undefined : keyTokens,
           };
         }
       }
@@ -3997,6 +4289,55 @@ export class CodeModeInspector {
     return null;
   }
 
+  /** 为含未知分支的模块成员访问生成完整能力兜底候选，避免混合已知读取方法时降级为仅检查敏感文件。 */
+  private static makeDynamicMethodCandidate(modKind: ModuleKind | 'global'): FnAliasEntry | null {
+    if (modKind === 'fs') {
+      return { kind: 'file', methodName: '__dynamic__', isWriteStdin: false, forceUnresolved: true };
+    }
+    if (modKind === 'tools' || modKind === 'global') {
+      return { kind: 'shell', methodName: '__dynamic_any__', isWriteStdin: false, forceUnresolved: true };
+    }
+    if (modKind === 'child_process') {
+      return { kind: 'shell', methodName: '__dynamic__', isWriteStdin: false, forceUnresolved: true };
+    }
+    return null;
+  }
+
+  private static mergeFunctionCandidates(candidates: Array<FnAliasEntry | null>): FnAliasEntry | null {
+    const all = candidates
+      .filter((candidate): candidate is FnAliasEntry => candidate !== null)
+      .flatMap((candidate) => [candidate, ...(candidate.alternatives ?? [])]);
+    const deduped = new Map<string, FnAliasEntry>();
+    for (const candidate of all) {
+      const prev = deduped.get(candidate.methodName);
+      if (!prev) {
+        deduped.set(candidate.methodName, candidate);
+      } else {
+        deduped.set(candidate.methodName, {
+          ...prev,
+          forceUnresolved: Boolean(prev.forceUnresolved || candidate.forceUnresolved),
+          dynamicMember: prev.dynamicMember ?? candidate.dynamicMember,
+        });
+      }
+    }
+    const unique = [...deduped.values()];
+    if (!unique.length) return null;
+    return { ...unique[0], alternatives: unique.slice(1).map(({ alternatives, ...candidate }) => candidate) };
+  }
+
+  /** 未调用的函数引用也要合并所有候选；递归删除与未知模块分支不能只归入敏感文件检查。 */
+  private static unresolvedReferenceKind(entry: FnAliasEntry): FnAliasEntry['kind'] | 'both' {
+    const candidates = [entry, ...(entry.alternatives ?? [])];
+    const shell = candidates.some(
+      (c) =>
+        c.kind === 'shell' ||
+        (c.kind === 'file' &&
+          (c.methodName === '__dynamic__' || CodeModeInspector.FS_RECURSIVE_DELETE_METHODS.has(c.methodName)))
+    );
+    const file = candidates.some((c) => c.kind !== 'shell' || c.methodName === '__dynamic_any__');
+    return shell && file ? 'both' : shell ? 'shell' : entry.kind;
+  }
+
   private static classifyStandaloneFnName(
     name: string
   ): { kind: 'shell' | 'file' | 'patch'; methodName: string; isWriteStdin: boolean } | null {
@@ -4022,7 +4363,8 @@ export class CodeModeInspector {
     requireFnAliases?: ReadonlySet<string>,
     localUserDefinedNames?: ReadonlySet<string>,
     activeShadowedParams?: ReadonlySet<string>,
-    lookupVar?: (name: string) => EvaluatedExpr
+    lookupVar?: (name: string) => EvaluatedExpr,
+    deferDynamicKey = false
   ): FnAliasEntry | null {
     const peeled = CodeModeInspector.peelTrailingBindCalls(exprTokens, lookupVar);
     let toks = CodeModeInspector.unwrapExprWrappers(peeled.coreTokens);
@@ -4055,9 +4397,27 @@ export class CodeModeInspector {
       recvToks[0].type === 'ident' &&
       (recvToks[0].value === 'globalThis' || recvToks[0].value === 'global' || recvToks[0].value === 'window')
     ) {
-      for (const n of step.names) {
-        const standalone = CodeModeInspector.classifyStandaloneFnName(n);
-        if (standalone) return withPreBound(standalone);
+      const raw = step.names.map(CodeModeInspector.classifyStandaloneFnName);
+      if (raw.some(Boolean) && step.hasUnknownKey) {
+        raw.push(CodeModeInspector.makeDynamicMethodCandidate('global'));
+      }
+      const candidates = CodeModeInspector.mergeFunctionCandidates(raw);
+      const dynMember =
+        deferDynamicKey && step.dynamicKeyTokens ? { modKind: 'global' as const, keyTokens: step.dynamicKeyTokens } : undefined;
+      if (candidates) {
+        return withPreBound({
+          ...candidates,
+          forceUnresolved: Boolean(candidates.forceUnresolved || step.hasUnknownKey),
+          ...(dynMember ? { dynamicMember: dynMember } : {}),
+        });
+      }
+      if (dynMember) {
+        return withPreBound({
+          kind: 'shell',
+          methodName: '__deferred_noop__',
+          isWriteStdin: false,
+          dynamicMember: dynMember,
+        });
       }
       return null;
     }
@@ -4065,20 +4425,37 @@ export class CodeModeInspector {
     const mod = CodeModeInspector.resolveModuleSource(recvToks, moduleAliases, requireFnAliases, lookupVar);
     if (!mod) return null;
 
-    for (const n of step.names) {
-      const classified = CodeModeInspector.classifyMethod(n);
-      if (classified) {
-        return withPreBound(
-          step.hasUnknownKey && mod !== 'dynamic_mod' ? { ...classified, forceUnresolved: true } : classified
-        );
+    const dynMember = deferDynamicKey && step.dynamicKeyTokens ? { modKind: mod, keyTokens: step.dynamicKeyTokens } : undefined;
+    if (mod === 'vm') {
+      if (dynMember) {
+        return withPreBound({
+          kind: 'shell',
+          methodName: '__deferred_noop__',
+          isWriteStdin: false,
+          dynamicMember: dynMember,
+        });
       }
+      return null;
     }
-    if (step.hasUnknownKey && (mod === 'tools' || mod === 'child_process' || mod === 'fs')) {
+
+    const rawCandidates: Array<FnAliasEntry | null> = step.names.map(CodeModeInspector.classifyMethod);
+    if (step.hasUnknownKey && mod !== 'dynamic_mod') {
+      rawCandidates.push(CodeModeInspector.makeDynamicMethodCandidate(mod));
+    }
+    const candidates = CodeModeInspector.mergeFunctionCandidates(rawCandidates);
+    if (candidates) {
+      return withPreBound({
+        ...candidates,
+        forceUnresolved: Boolean(candidates.forceUnresolved || (step.hasUnknownKey && mod !== 'dynamic_mod')),
+        ...(dynMember ? { dynamicMember: dynMember } : {}),
+      });
+    }
+    if (dynMember) {
       return withPreBound({
         kind: mod === 'fs' ? 'file' : 'shell',
-        methodName: '__dynamic__',
+        methodName: '__deferred_noop__',
         isWriteStdin: false,
-        forceUnresolved: true,
+        dynamicMember: dynMember,
       });
     }
     return null;
@@ -4091,7 +4468,8 @@ export class CodeModeInspector {
     moduleAliases?: Map<string, ModuleKind>,
     createRequireAliases?: Set<string>,
     vmExecFnAliases?: Set<string>,
-    lookupVar?: (name: string) => EvaluatedExpr
+    lookupVar?: (name: string) => EvaluatedExpr,
+    deferDynamicKey = false
   ): void {
     const groups = CodeModeInspector.splitTopLevelTokens(patternTokens, ',');
     for (const g of groups) {
@@ -4118,6 +4496,7 @@ export class CodeModeInspector {
         const keySide = core.slice(0, colonIdx);
         let origKeys: string[] = [];
         let hasUnknownKey = false;
+        let dynamicKeyTokens: JsToken[] | undefined;
         if (keySide.length === 1 && (keySide[0].type === 'ident' || keySide[0].type === 'string')) {
           origKeys = [keySide[0].value];
         } else if (
@@ -4127,10 +4506,14 @@ export class CodeModeInspector {
           keySide[keySide.length - 1].type === 'punct' &&
           keySide[keySide.length - 1].value === ']'
         ) {
+          const innerKeyTokens = keySide.slice(1, -1);
           const effectiveLookup = lookupVar ?? (() => ({ values: [], hasUnknownPart: true }));
-          const ev = CodeModeInspector.evaluateExprTokens(keySide.slice(1, -1), effectiveLookup);
+          const ev = CodeModeInspector.evaluateExprTokens(innerKeyTokens, effectiveLookup);
           origKeys = ev.values;
           hasUnknownKey = ev.hasUnknownPart || ev.values.length === 0;
+          if (!(innerKeyTokens.length === 1 && innerKeyTokens[0].type === 'string')) {
+            dynamicKeyTokens = innerKeyTokens;
+          }
         }
         const localSide = core.slice(colonIdx + 1);
         if (
@@ -4146,40 +4529,42 @@ export class CodeModeInspector {
             moduleAliases,
             createRequireAliases,
             vmExecFnAliases,
-            lookupVar
+            lookupVar,
+            deferDynamicKey
           );
           continue;
         }
         const localTok = localSide[0];
         if (localTok?.type === 'ident') {
-          let matched = false;
+          const candidates: Array<FnAliasEntry | null> = [];
           for (const origKey of origKeys) {
             if (origKey === 'default') {
               moduleAliases?.set(localTok.value, modKind);
-              matched = true;
             } else if (modKind === 'module' && origKey === 'createRequire') {
               createRequireAliases?.add(localTok.value);
-              matched = true;
             } else if (modKind === 'vm' && CodeModeInspector.isVmExecMethodName(origKey)) {
               vmExecFnAliases?.add(localTok.value);
-              matched = true;
             } else {
               const classified = CodeModeInspector.classifyMethod(origKey);
               if (classified) {
-                fnAliases.set(
-                  localTok.value,
-                  hasUnknownKey && modKind !== 'dynamic_mod' ? { ...classified, forceUnresolved: true } : classified
-                );
-                matched = true;
+                candidates.push(hasUnknownKey && modKind !== 'dynamic_mod' ? { ...classified, forceUnresolved: true } : classified);
               }
             }
           }
-          if (!matched && hasUnknownKey && (modKind === 'tools' || modKind === 'child_process' || modKind === 'fs')) {
+          if (hasUnknownKey && modKind !== 'dynamic_mod') {
+            candidates.push(CodeModeInspector.makeDynamicMethodCandidate(modKind));
+          }
+          const combined = CodeModeInspector.mergeFunctionCandidates(candidates);
+          const dynMember =
+            deferDynamicKey && dynamicKeyTokens ? { modKind, keyTokens: dynamicKeyTokens } : undefined;
+          if (combined) {
+            fnAliases.set(localTok.value, dynMember ? { ...combined, dynamicMember: dynMember } : combined);
+          } else if (dynMember) {
             fnAliases.set(localTok.value, {
               kind: modKind === 'fs' ? 'file' : 'shell',
-              methodName: '__dynamic__',
+              methodName: '__deferred_noop__',
               isWriteStdin: false,
-              forceUnresolved: true,
+              dynamicMember: dynMember,
             });
           }
         }
@@ -4200,6 +4585,14 @@ export class CodeModeInspector {
     closeIndexOf?: (openIdx: number) => number,
     extraUnresolved = false
   ): ResolvedCallMatch {
+    if (base.alternatives?.length && !base.dynamicMember) {
+      const { alternatives, ...primary } = base;
+      const resolved = [primary, ...alternatives].map((candidate) => CodeModeInspector.finalizeResolvedCallMatch(
+        { ...candidate, preBoundArgGroups: base.preBoundArgGroups ?? candidate.preBoundArgGroups },
+        tail, tokens, closeIndexOf, extraUnresolved || Boolean(base.forceUnresolved)
+      ));
+      return { ...resolved[0], alternatives: resolved.slice(1) };
+    }
     const preBound = base.preBoundArgGroups;
     if (preBound && preBound.length > 0) {
       let callGroups: JsToken[][] = [];
@@ -4236,7 +4629,10 @@ export class CodeModeInspector {
         consumedEndIdx: tail.consumedEndIdx,
         overrideArgTokens: CodeModeInspector.joinArgGroups([...preBound, ...callGroups]),
         callWrapper: 'direct',
-        forceUnresolved: Boolean(base.forceUnresolved || tail.forceUnresolved || extraUnresolved || unresolvedApply),
+        forceUnresolved: base.dynamicMember
+          ? Boolean(tail.forceUnresolved || unresolvedApply)
+          : Boolean(base.forceUnresolved || tail.forceUnresolved || extraUnresolved || unresolvedApply),
+        dynamicMember: base.dynamicMember,
       };
     }
 
@@ -4248,7 +4644,10 @@ export class CodeModeInspector {
       consumedEndIdx: tail.consumedEndIdx,
       overrideArgTokens: tail.overrideArgGroups ? CodeModeInspector.joinArgGroups(tail.overrideArgGroups) : undefined,
       callWrapper: tail.callWrapper,
-      forceUnresolved: Boolean(base.forceUnresolved || tail.forceUnresolved || extraUnresolved),
+      forceUnresolved: base.dynamicMember
+        ? Boolean(tail.forceUnresolved)
+        : Boolean(base.forceUnresolved || tail.forceUnresolved || extraUnresolved),
+      dynamicMember: base.dynamicMember,
     };
   }
 
@@ -4264,7 +4663,8 @@ export class CodeModeInspector {
     localUserDefinedNames?: ReadonlySet<string>,
     activeShadowedParams?: ReadonlySet<string>,
     closeIndexOf?: (openIdx: number) => number,
-    lookupVar?: (name: string) => EvaluatedExpr
+    lookupVar?: (name: string) => EvaluatedExpr,
+    deferDynamicKey = false
   ): ResolvedCallMatch | null {
     const tok = tokens[idx];
     if (!tok) return null;
@@ -4287,7 +4687,8 @@ export class CodeModeInspector {
             innerMod === 'tools' ||
             innerMod === 'child_process' ||
             innerMod === 'fs' ||
-            innerMod === 'dynamic_mod'
+            innerMod === 'dynamic_mod' ||
+            (deferDynamicKey && innerMod === 'vm')
           ) {
             modKind = innerMod;
             afterObjIdx = closeGroup + 1;
@@ -4303,7 +4704,8 @@ export class CodeModeInspector {
               requireFnAliases,
               localUserDefinedNames,
               activeShadowedParams,
-              lookupVar
+              lookupVar,
+              deferDynamicKey
             );
             if (indirectFn) {
               return CodeModeInspector.finalizeResolvedCallMatch(indirectFn, tail, tokens, closeIndexOf);
@@ -4326,32 +4728,41 @@ export class CodeModeInspector {
     ) {
       const gStep = CodeModeInspector.readMemberStep(tokens, idx + 1, closeIndexOf, lookupVar);
       if (gStep) {
-        for (const n of gStep.names) {
-          const standalone = CodeModeInspector.classifyStandaloneFnName(n);
-          if (standalone) {
-            const tail = CodeModeInspector.matchCallOrBindTail(tokens, gStep.nextIdx, closeIndexOf, lookupVar);
-            if (tail) {
-              return CodeModeInspector.finalizeResolvedCallMatch(
-                standalone,
-                tail,
-                tokens,
-                closeIndexOf,
-                gStep.hasUnknownKey
-              );
-            }
+        const tail = CodeModeInspector.matchCallOrBindTail(tokens, gStep.nextIdx, closeIndexOf, lookupVar);
+        if (tail) {
+          if (deferDynamicKey && gStep.dynamicKeyTokens) {
+            return CodeModeInspector.finalizeResolvedCallMatch(
+              {
+                kind: 'shell',
+                methodName: '__deferred_noop__',
+                isWriteStdin: false,
+                dynamicMember: { modKind: 'global', keyTokens: gStep.dynamicKeyTokens },
+              },
+              tail,
+              tokens,
+              closeIndexOf,
+              false
+            );
           }
+          const raw = gStep.names.map(CodeModeInspector.classifyStandaloneFnName);
+          if (raw.some(Boolean) && gStep.hasUnknownKey) {
+            raw.push(CodeModeInspector.makeDynamicMethodCandidate('global'));
+          }
+          const candidates = CodeModeInspector.mergeFunctionCandidates(raw);
+          if (candidates) return CodeModeInspector.finalizeResolvedCallMatch(candidates, tail, tokens, closeIndexOf, gStep.hasUnknownKey);
         }
       }
     }
 
     // 0c. 直接模块别名或 Inline require(...).execSync(...) / import(...)["execSync"](...)
     if (!modKind && tok.type === 'ident') {
-      const candidateMod = moduleAliases.get(tok.value);
+      const candidateMod = activeShadowedParams?.has(tok.value) ? undefined : moduleAliases.get(tok.value);
       if (
         candidateMod === 'tools' ||
         candidateMod === 'child_process' ||
         candidateMod === 'fs' ||
-        candidateMod === 'dynamic_mod'
+        candidateMod === 'dynamic_mod' ||
+        (deferDynamicKey && candidateMod === 'vm')
       ) {
         modKind = candidateMod;
         afterObjIdx = idx + 1;
@@ -4363,7 +4774,12 @@ export class CodeModeInspector {
       if (closeReq > idx + 1 && closeReq < tokens.length) {
         const firstArg = CodeModeInspector.splitTopLevelTokens(tokens.slice(idx + 2, closeReq), ',')[0] ?? [];
         const classifiedMod = CodeModeInspector.resolveRequireOrImportArg(firstArg, lookupVar);
-        if (classifiedMod === 'child_process' || classifiedMod === 'fs' || classifiedMod === 'dynamic_mod') {
+        if (
+          classifiedMod === 'child_process' ||
+          classifiedMod === 'fs' ||
+          classifiedMod === 'dynamic_mod' ||
+          (deferDynamicKey && classifiedMod === 'vm')
+        ) {
           modKind = classifiedMod;
           afterObjIdx = closeReq + 1;
         }
@@ -4393,36 +4809,37 @@ export class CodeModeInspector {
     if (modKind) {
       const methodStep = CodeModeInspector.readMemberStep(tokens, afterObjIdx, closeIndexOf, lookupVar);
       if (methodStep) {
-        for (const mName of methodStep.names) {
-          const classified = CodeModeInspector.classifyMethod(mName);
-          if (classified) {
-            const tail = CodeModeInspector.matchCallOrBindTail(tokens, methodStep.nextIdx, closeIndexOf, lookupVar);
-            if (tail) {
+        const tail = CodeModeInspector.matchCallOrBindTail(tokens, methodStep.nextIdx, closeIndexOf, lookupVar);
+        if (tail) {
+          if (deferDynamicKey && methodStep.dynamicKeyTokens) {
+            return CodeModeInspector.finalizeResolvedCallMatch(
+              {
+                kind: modKind === 'fs' ? 'file' : 'shell',
+                methodName: '__deferred_noop__',
+                isWriteStdin: false,
+                dynamicMember: { modKind, keyTokens: methodStep.dynamicKeyTokens },
+              },
+              tail,
+              tokens,
+              closeIndexOf,
+              false
+            );
+          }
+          if (modKind !== 'vm') {
+            const rawCandidates: Array<FnAliasEntry | null> = methodStep.names.map(CodeModeInspector.classifyMethod);
+            if (methodStep.hasUnknownKey && modKind !== 'dynamic_mod') {
+              rawCandidates.push(CodeModeInspector.makeDynamicMethodCandidate(modKind));
+            }
+            const candidates = CodeModeInspector.mergeFunctionCandidates(rawCandidates);
+            if (candidates) {
               return CodeModeInspector.finalizeResolvedCallMatch(
-                classified,
+                candidates,
                 tail,
                 tokens,
                 closeIndexOf,
                 methodStep.hasUnknownKey && modKind !== 'dynamic_mod'
               );
             }
-          }
-        }
-        if (methodStep.hasUnknownKey && modKind !== 'dynamic_mod') {
-          const tail = CodeModeInspector.matchCallOrBindTail(tokens, methodStep.nextIdx, closeIndexOf, lookupVar);
-          if (tail) {
-            return CodeModeInspector.finalizeResolvedCallMatch(
-              {
-                kind: modKind === 'fs' ? 'file' : 'shell',
-                methodName: '__dynamic__',
-                isWriteStdin: false,
-                forceUnresolved: true,
-              },
-              tail,
-              tokens,
-              closeIndexOf,
-              true
-            );
           }
         }
       }
@@ -4537,13 +4954,14 @@ export class CodeModeInspector {
     activeShadowedParams?: ReadonlySet<string>,
     closeIndexOf?: (openIdx: number) => number,
     lookupVar?: (name: string) => EvaluatedExpr,
-    directlyInObjectLiteral = false
-  ): { kind: 'shell' | 'file' | 'patch' | 'both'; endIdx: number } | null {
+    directlyInObjectLiteral = false,
+    deferDynamicKey = false
+  ): { kind: 'shell' | 'file' | 'patch' | 'both' | 'deferred'; endIdx: number; dynamicMember?: DynamicMemberSource } | null {
     const tok = tokens[idx];
     if (!tok || tok.type !== 'ident') return null;
 
     // 1. 模块成员裸引用（兼容点号、下标 fs["readFileSync"]、fs.promises["readFile"] 与未立即调用的 .bind(fs)）
-    const modKind = moduleAliases.get(tok.value);
+    const modKind = activeShadowedParams?.has(tok.value) ? undefined : moduleAliases.get(tok.value);
     if (modKind) {
       let cursor = idx + 1;
       while (cursor < tokens.length) {
@@ -4569,17 +4987,27 @@ export class CodeModeInspector {
         const isInvokedNext =
           tokens[afterRefIdx]?.value === '(' ||
           (tokens[afterRefIdx]?.value === '?.' && tokens[afterRefIdx + 1]?.value === '(');
-        if (!isInvokedNext) {
-          if ((modKind === 'vm' || modKind === 'dynamic_mod') && mStep.names.some((n) => CodeModeInspector.isVmExecMethodName(n))) {
-            if (CodeModeInspector.isNonEscapingGuardContext(tokens, idx, afterRefIdx)) return null;
+        if (!isInvokedNext && !CodeModeInspector.isNonEscapingGuardContext(tokens, idx, afterRefIdx)) {
+          if (deferDynamicKey && mStep.dynamicKeyTokens) {
+            return {
+              kind: 'deferred',
+              endIdx: afterRefIdx,
+              dynamicMember: { modKind, keyTokens: mStep.dynamicKeyTokens },
+            };
+          }
+          if (
+            (modKind === 'vm' || modKind === 'dynamic_mod') &&
+            (mStep.names.some((n) => CodeModeInspector.isVmExecMethodName(n)) || (modKind === 'vm' && mStep.hasUnknownKey))
+          ) {
             return { kind: 'both', endIdx: afterRefIdx };
           }
-          for (const mName of mStep.names) {
-            const classified = CodeModeInspector.classifyMethod(mName);
-            if (classified) {
-              if (CodeModeInspector.isNonEscapingGuardContext(tokens, idx, afterRefIdx)) return null;
-              return { kind: classified.kind, endIdx: afterRefIdx };
-            }
+          const raw: Array<FnAliasEntry | null> = mStep.names.map(CodeModeInspector.classifyMethod);
+          if (mStep.hasUnknownKey && modKind !== 'dynamic_mod') {
+            raw.push(CodeModeInspector.makeDynamicMethodCandidate(modKind));
+          }
+          const candidates = CodeModeInspector.mergeFunctionCandidates(raw);
+          if (candidates) {
+            return { kind: CodeModeInspector.unresolvedReferenceKind(candidates), endIdx: afterRefIdx };
           }
         }
       }
@@ -4598,13 +5026,22 @@ export class CodeModeInspector {
           tokens[afterRefIdx]?.value === '(' ||
           (tokens[afterRefIdx]?.value === '?.' && tokens[afterRefIdx + 1]?.value === '(');
         if (!isInvokedNext && !CodeModeInspector.isNonEscapingGuardContext(tokens, idx, afterRefIdx)) {
+          if (deferDynamicKey && gStep.dynamicKeyTokens) {
+            return {
+              kind: 'deferred',
+              endIdx: afterRefIdx,
+              dynamicMember: { modKind: 'global', keyTokens: gStep.dynamicKeyTokens },
+            };
+          }
           if (gStep.names.includes('eval') || gStep.names.includes('Function')) {
             return { kind: 'both', endIdx: afterRefIdx };
           }
-          for (const n of gStep.names) {
-            const standalone = CodeModeInspector.classifyStandaloneFnName(n);
-            if (standalone) return { kind: standalone.kind, endIdx: afterRefIdx };
+          const raw: Array<FnAliasEntry | null> = gStep.names.map(CodeModeInspector.classifyStandaloneFnName);
+          if (raw.some(Boolean) && gStep.hasUnknownKey) {
+            raw.push(CodeModeInspector.makeDynamicMethodCandidate('global'));
           }
+          const candidates = CodeModeInspector.mergeFunctionCandidates(raw);
+          if (candidates) return { kind: CodeModeInspector.unresolvedReferenceKind(candidates), endIdx: afterRefIdx };
         }
       }
     }
@@ -4636,7 +5073,12 @@ export class CodeModeInspector {
       }
       const aliasHit = fnAliases?.get(tok.value);
       if (aliasHit) {
-        return { kind: aliasHit.kind, endIdx: endRefIdx };
+        if (deferDynamicKey && aliasHit.dynamicMember) {
+          return { kind: 'deferred', endIdx: endRefIdx, dynamicMember: aliasHit.dynamicMember };
+        }
+        if (aliasHit.methodName !== '__deferred_noop__') {
+          return { kind: CodeModeInspector.unresolvedReferenceKind(aliasHit), endIdx: endRefIdx };
+        }
       }
       if (vmExecFnAliases?.has(tok.value)) {
         return { kind: 'both', endIdx: endRefIdx };

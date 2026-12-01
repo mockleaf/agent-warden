@@ -5,10 +5,12 @@ import { FileScanHelper } from './FileScanHelper.js';
 import { RiskDetector, ToolCallSample } from './RiskDetector.js';
 
 /**
- * 单次模型响应的 token 用量记录（dedupKey 用于跨文件全局去重）
+ * 单次模型响应的 token 用量记录（dedupKey 用于跨文件全局去重；coveredByKeys 记录已被旧版累计快照覆盖的等价键）
  */
 export interface CodexUsageRecord {
   dedupKey: string;
+  /** 若该条新格式记录是从某条旧版 token_count 累计记录拆分/覆盖而来，则记录对应的旧版 dedupKey 供跨父子文件去重 */
+  coveredByKeys?: string[];
   timestamp: string;
   model: string;
   input: number;
@@ -105,6 +107,8 @@ export class CodexLogParser {
     const threadMax = { input: 0, cached: 0, output: 0, reasoning: 0 };
     // 统一维护文件内已入账的累计用量水位，支持旧版 token_count 与新版 token_usage_record 混合续写日志既不漏算历史增量也不重复计费
     const accountedCumulative = { input: 0, cached: 0, output: 0, reasoning: 0 };
+    // 记录自上一条旧版 token_count 之后入账的新格式记录下标，当后续累计快照吞并这些增量时补充 coveredByKeys 关联
+    const unlinkedModernIndicesSinceLastLegacy: number[] = [];
     let lastTurnLegacySlot: {
       usageIdx: number;
       turnIdx: number;
@@ -115,7 +119,8 @@ export class CodexLogParser {
       reasoning: number;
       curTotal: { input: number; cached: number; output: number; reasoning: number };
     } | null = null;
-    const getCanonicalRoot = () => (isFork && rootSessionId === fileStem ? fileStem.split('_')[0] : rootSessionId);
+    const getCanonicalRoot = () =>
+      forkParentId || (isFork && rootSessionId === fileStem ? fileStem.split('_')[0] : rootSessionId);
     const toolCalls: ToolCallSample[] = [];
 
     const { rowCount, truncated } = FileScanHelper.forEachJsonLine(
@@ -204,10 +209,11 @@ export class CodexLogParser {
               seenInFile.add(record.dedupKey);
               peakContextTokens = Math.max(peakContextTokens, record.input);
 
-              const sameDayOrMissingTs =
+              // 无累计字段时只关联同一轮中相邻落盘的记录，不用自然日边界判断响应身份。
+              const adjacentOrMissingTs =
                 !ts ||
                 !lastTurnLegacySlot?.ts ||
-                FileScanHelper.toLocalDateKey(ts) === FileScanHelper.toLocalDateKey(lastTurnLegacySlot.ts);
+                Math.abs(Date.parse(ts) - Date.parse(lastTurnLegacySlot.ts)) <= 60_000;
 
               const matchesPrecedingLegacyInTurn =
                 lastTurnLegacySlot !== null &&
@@ -222,18 +228,36 @@ export class CodexLogParser {
                     lastTurnLegacySlot.cached === record.cached &&
                     lastTurnLegacySlot.output === record.output &&
                     lastTurnLegacySlot.reasoning === record.reasoning &&
-                    sameDayOrMissingTs));
+                    adjacentOrMissingTs));
 
               if (matchesPrecedingLegacyInTurn && lastTurnLegacySlot) {
-                usages[lastTurnLegacySlot.usageIdx] = record;
+                const legacy = usages[lastTurnLegacySlot.usageIdx];
+                // legacy 可能同时补齐更早缺失的历史，单次响应只替换它覆盖的那部分，并记录原 legacy.dedupKey 供跨父子日志去重。
+                const matched: CodexUsageRecord = {
+                  ...record,
+                  coveredByKeys: Array.from(new Set([...(record.coveredByKeys ?? []), legacy.dedupKey])),
+                };
+                const remainder = { ...legacy };
+                for (const key of ['input', 'cached', 'output', 'reasoning'] as const) {
+                  matched[key] = Math.min(record[key], legacy[key]);
+                  remainder[key] = legacy[key] - matched[key];
+                }
+                if (remainder.input + remainder.cached + remainder.output + remainder.reasoning > 0) {
+                  usages[lastTurnLegacySlot.usageIdx] = remainder;
+                  usages.push(matched);
+                } else {
+                  usages[lastTurnLegacySlot.usageIdx] = matched;
+                }
                 lastTurnLegacySlot = null;
               } else {
+                unlinkedModernIndicesSinceLastLegacy.push(usages.length);
                 usages.push(record);
                 lastTurnLegacySlot = null;
-                accountedCumulative.input = Math.max(accountedCumulative.input + record.input, threadIn);
-                accountedCumulative.cached = Math.max(accountedCumulative.cached + record.cached, threadCached);
-                accountedCumulative.output = Math.max(accountedCumulative.output + record.output, threadOut);
-                accountedCumulative.reasoning = Math.max(accountedCumulative.reasoning + record.reasoning, threadReas);
+                // 水位只表示实际加入 usages 的用量；threadMax 是观测累计值，不能冒充已入账历史。
+                accountedCumulative.input += record.input;
+                accountedCumulative.cached += record.cached;
+                accountedCumulative.output += record.output;
+                accountedCumulative.reasoning += record.reasoning;
               }
             }
           }
@@ -265,6 +289,7 @@ export class CodexLogParser {
             threadMax.output = Math.max(threadMax.output, curOut);
             threadMax.reasoning = Math.max(threadMax.reasoning, curReas);
 
+            const prevAccounted = { ...accountedCumulative };
             const dIn = Math.max(0, curIn - accountedCumulative.input);
             const dCached = Math.max(0, curCached - accountedCumulative.cached);
             const dOut = Math.max(0, curOut - accountedCumulative.output);
@@ -275,11 +300,29 @@ export class CodexLogParser {
             accountedCumulative.output = Math.max(accountedCumulative.output, curOut);
             accountedCumulative.reasoning = Math.max(accountedCumulative.reasoning, curReas);
 
+            const cumulativeSignature = `${ts}|${accountedCumulative.input}|${accountedCumulative.cached}|${accountedCumulative.output}|${accountedCumulative.reasoning}`;
+            const dedupKey = ts
+              ? `legacy_tc|${cumulativeSignature}`
+              : `legacy_tc|${getCanonicalRoot()}|${cumulativeSignature}`;
+
+            // 若当前累计快照完全覆盖此前新格式增量，为这些新记录补挂等价 legacy key，防止父子分叉文件重复计费
+            if (
+              unlinkedModernIndicesSinceLastLegacy.length > 0 &&
+              curIn >= prevAccounted.input &&
+              curCached >= prevAccounted.cached &&
+              curOut >= prevAccounted.output &&
+              curReas >= prevAccounted.reasoning
+            ) {
+              for (const idx of unlinkedModernIndicesSinceLastLegacy) {
+                const rec = usages[idx];
+                if (rec) {
+                  rec.coveredByKeys = Array.from(new Set([...(rec.coveredByKeys ?? []), dedupKey]));
+                }
+              }
+              unlinkedModernIndicesSinceLastLegacy.length = 0;
+            }
+
             if (dIn + dCached + dOut + dReas > 0) {
-              const cumulativeSignature = `${ts}|${accountedCumulative.input}|${accountedCumulative.cached}|${accountedCumulative.output}|${accountedCumulative.reasoning}`;
-              const dedupKey = ts
-                ? `legacy_tc|${cumulativeSignature}`
-                : `legacy_tc|${getCanonicalRoot()}|${cumulativeSignature}`;
               if (!seenInFile.has(dedupKey)) {
                 seenInFile.add(dedupKey);
                 const usageIdx = usages.length;

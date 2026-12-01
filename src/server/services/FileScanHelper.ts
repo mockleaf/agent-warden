@@ -518,6 +518,11 @@ export class FileScanHelper {
     }
   }
 
+  /** 由扫描层区分“没有会话”和“会话过大”，避免读取保护导致账单静默消失。 */
+  public static exceedsJsonReadLimit(size: number): boolean {
+    return size > FileScanHelper.DIRECT_READ_LIMIT_BYTES;
+  }
+
   /**
    * 受体积上限保护地读取文本文件（超出上限时仅截取头部 + 尾部片段）
    */

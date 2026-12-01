@@ -95,7 +95,7 @@ node dist-server/cli/warden.js status  # 在终端直接输出本机账单与风
 ## 开发与打包
 
 ```bash
-pnpm test          # 构建并运行全部 48 项单元与集成测试套件
+pnpm test          # 构建并运行全部 58 项单元与集成测试套件
 pnpm run dev       # 后端 + Vite 热更新开发模式
 pnpm run dist      # 在本机打包桌面安装程序
 ```

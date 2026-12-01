@@ -3,6 +3,7 @@ import { Globe, Monitor, Moon, RefreshCw, Shield, Sun } from 'lucide-react';
 import { HookSupportedProvider } from '../shared/agentCatalog';
 import { DashboardSnapshot, FirewallPolicy } from '../shared/types';
 import { SnapshotFetchCoordinator } from '../shared/SnapshotFetchCoordinator';
+import { PolicyUpdateQueue } from '../shared/PolicyUpdateQueue';
 import { I18N, Locale, ThemeMode } from '../shared/i18n';
 import { OverviewTab } from './components/OverviewTab';
 import { FirewallTab } from './components/FirewallTab';
@@ -111,6 +112,7 @@ export const App: React.FC = () => {
   }, []);
 
   const policyRevisionRef = useRef(0);
+  const policyWriteQueueRef = useRef(new PolicyUpdateQueue());
   const inFlightPolicyCountRef = useRef(0);
   const latestOptimisticPolicyRef = useRef<FirewallPolicy | null>(null);
 
@@ -181,17 +183,18 @@ export const App: React.FC = () => {
     }
     inFlightPolicyCountRef.current += 1;
     try {
-      const res = await fetch('/api/policy', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
+      const updatedPolicy = await policyWriteQueueRef.current.enqueue(async () => {
+        const res = await fetch('/api/policy', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        if (!res.ok) throw new Error(`Policy update failed: ${res.status}`);
+        return (await res.json()) as FirewallPolicy;
       });
-      if (res.ok) {
-        const updatedPolicy = (await res.json()) as FirewallPolicy;
-        if (policyRevisionRef.current === myRev) {
-          latestOptimisticPolicyRef.current = updatedPolicy;
-          setSnapshot((prev) => (prev ? { ...prev, policy: updatedPolicy } : prev));
-        }
+      if (policyRevisionRef.current === myRev) {
+        latestOptimisticPolicyRef.current = updatedPolicy;
+        setSnapshot((prev) => (prev ? { ...prev, policy: updatedPolicy } : prev));
       }
     } catch {
       // 忽略瞬时请求失败
@@ -355,6 +358,18 @@ export const App: React.FC = () => {
 
       {/* 主体内容区：移除固定窄宽限制，窗口最大化或全屏时完全铺开 */}
       <main className="w-full flex-1 px-5 py-6 sm:px-7 xl:px-10">
+        {!!snapshot?.oversizedSessionFiles?.length && (
+          <details role="status" className="mb-4 rounded-xl border border-amber-400/40 bg-amber-100/20 p-3 text-sm">
+            <summary>
+              {locale === 'zh'
+                ? `${snapshot.oversizedSessionFiles.length} 个会话超过读取上限，统计不完整；已保留可用的上次结果。`
+                : `${snapshot.oversizedSessionFiles.length} sessions exceed the reading limit. Totals are incomplete; previous results are retained when available.`}
+            </summary>
+            <ul className="mt-2 break-all">
+              {snapshot.oversizedSessionFiles.map((file) => <li key={file}>{file}</li>)}
+            </ul>
+          </details>
+        )}
         {!snapshot ? (
           <div className="py-24 text-center text-sm text-orca-muted">
             {locale === 'en' ? 'Scanning local AI coding sessions...' : '正在扫描本机 AI 会话记录...'}

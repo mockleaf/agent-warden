@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
+import { AgentPaths } from '../server/services/AgentPaths.js';
 import { RuntimeSecurityHelper } from '../server/services/RuntimeSecurityHelper.js';
 import {
   REGISTERED_CODE_MODE_TOOLS,
@@ -52,7 +54,13 @@ export class HookRunner {
     if (/[\\/]\.factory[\\/]/.test(combinedPath)) return 'droid';
     if (/[\\/]\.cursor[\\/]/.test(combinedPath)) return 'cursor';
     if (/[\\/]\.claude[\\/]/.test(combinedPath)) return 'claude';
-    if (/[\\/]\.codex[\\/]/.test(combinedPath) || /^(gpt|codex|o\d)/i.test(modelName)) {
+    const codexHome = path.resolve(AgentPaths.codexHome());
+    const underCodexHome = [transcriptPath, cwdPath].some((candidate) => {
+      if (!candidate) return false;
+      const rel = path.relative(codexHome, path.resolve(candidate));
+      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    });
+    if (underCodexHome || /[\\/]\.codex[\\/]/.test(combinedPath) || /^(gpt|codex|o\d)/i.test(modelName)) {
       return 'codex';
     }
     return 'claude';
