@@ -65,6 +65,11 @@ jobs:
           cat <<EOF > ../release-notes.md
           ## 🛡️ Agent Warden ${TAG} — Out-of-the-Box Desktop Installers
 
+          ### ✨ Highlights / 核心能力
+          - **30+ AI Coding Agents Cost & Cache Radar**: Zero-config local session & SQLite scan across Claude Code, OpenAI Codex, Cursor, OpenCode, Gemini / Antigravity, Cline, Qwen Code, Factory Droid, and more — 100% on-device (\`127.0.0.1\`).
+          - **1-Click \`PreToolUse\` Live Firewall**: Instant 15-second hold-to-approve circuit breaker blocking \`rm -rf\`, \`git push --force\`, \`.env\` / SSH secret leaks, and runaway loops across Shell & JS/TS Code Mode.
+          - **Zero-Install CLI Alternative**: \`npx agent-warden\` (Node.js 22.13+).
+
           ### 📦 Downloads / 安装包下载
 
           | Platform / 系统平台 | File / 安装包 | Notes / 说明 |
@@ -73,7 +78,7 @@ jobs:
           | **macOS · Intel** | \`Agent-Warden-*-mac-x64.dmg\` | Native Intel x64 |
           | **Windows 10/11 · Setup** | \`Agent-Warden-Setup-*-win-x64.exe\` | Custom install dir + Desktop/Start shortcuts + System tray |
           | **Windows 10/11 · Portable** | \`Agent-Warden-Portable-*-win-x64.exe\` | Zero-install single executable (免安装绿色单文件版) |
-          | **Linux · x64** | \`Agent-Warden-*-linux-x64.AppImage\` | Portable single-file AppImage |
+          | **Linux · x64** | \`Agent-Warden-*-linux-x86_64.AppImage\` | Portable single-file AppImage |
 
           ### 🚀 First-Launch Tips / 首次打开提示（开源免证书版）
           - **macOS**: Drag \`Agent Warden.app\` to \`Applications\`, then right-click → **Open**. If Gatekeeper reports it cannot be opened, run once in Terminal:
