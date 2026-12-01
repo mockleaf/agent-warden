@@ -4395,3 +4395,203 @@ test('修复对象别名逃逸与getter漏拦、新旧Codex混合计费、1130�
     fs.rmSync(srvTmp, { recursive: true, force: true });
   }
 });
+
+test('修复候选值截断与多分支漏拦、递归删除选项展开覆盖及Codex混合用量反向去重', async () => {
+  // 1. [P1] 候选值超过 16 项上限或 join/spawn 存在多分支时不再静默丢弃后置危险项
+  const safe16Cmds = Array.from({ length: 16 }, (_, idx) => `'echo ok_${idx}'`).join(', ');
+  assert.ok(
+    RiskDetector.evaluateSingleToolCall(
+      'js_repl',
+      `for (const c of [${safe16Cmds}, 'rm -rf ./dist']) { tools.exec_command(c); }`
+    ) !== null,
+    'for...of 第 17 项为危险命令时必须进入未完整核验拦截分支'
+  );
+  const safe16Files = Array.from({ length: 16 }, (_, idx) => `'file_${idx}.txt'`).join(', ');
+  assert.ok(
+    RiskDetector.evaluateSingleToolCall(
+      'js_repl',
+      `for (const f of [${safe16Files}, '.env']) { tools.read_file(f); }`
+    ) !== null,
+    'for...of 第 17 项为 .env 时必须拦截'
+  );
+  assert.equal(
+    RiskDetector.evaluateSingleToolCall('js_repl', "for (const c of ['echo 1', 'echo 2', 'echo 3']) { tools.exec_command(c); }"),
+    null,
+    '16 项以内的纯安全 for...of 循环不得误报'
+  );
+  assert.equal(
+    RiskDetector.evaluateSingleToolCall('js_repl', "tools.exec_command([cond ? 'echo ok' : 'rm -rf', './dist'].join(' '));")?.category,
+    'dangerous_command',
+    '数组 .join 多分支条件表达式第 2 分支危险命令必须检出'
+  );
+  assert.equal(
+    RiskDetector.evaluateSingleToolCall(
+      'js_repl',
+      "const cp = require('node:child_process'); cp.spawnSync('rm', [cond ? 'ok' : '-rf', './dist']);"
+    )?.category,
+    'dangerous_command',
+    'spawnSync 参数数组第 2 分支危险参数必须检出'
+  );
+  const or17 = [...Array.from({ length: 16 }, (_, idx) => `'echo ${idx}'`), "'rm -rf ./dist'"].join(' || ');
+  assert.ok(
+    RiskDetector.evaluateSingleToolCall('js_repl', `const cmd = ${or17}; tools.exec_command(cmd);`) !== null,
+    '超过 16 项的 || 链截断后必须标记未知并触发拦截'
+  );
+  assert.ok(
+    RiskDetector.evaluateSingleToolCall(
+      'js_repl',
+      "const a = 'echo 1' || 'echo 2' || 'echo 3' || 'echo 4' || 'rm '; const b = 'x1' || 'x2' || 'x3' || '-rf ./dist'; tools.exec_command(a + b);"
+    ) !== null,
+    '笛卡尔拼接超过 16 项上限时必须保留 hasUnknownPart 触发拦截'
+  );
+
+  // 2. [P1] fs.rmSync 递归删除选项被后续展开或重复同名属性覆盖时必须拦截
+  assert.equal(
+    RiskDetector.evaluateSingleToolCall(
+      'js_repl',
+      "const fs = require('node:fs'); const options={recursive:true,force:true}; fs.rmSync('./dist',{recursive:false,...options});"
+    )?.category,
+    'dangerous_command',
+    '{recursive:false, ...options} 后续展开覆盖必须拦截'
+  );
+  assert.equal(
+    RiskDetector.evaluateSingleToolCall(
+      'js_repl',
+      "const fs = require('node:fs'); fs.rmSync('./dist', { recursive: false, recursive: true });"
+    )?.category,
+    'dangerous_command',
+    '重复属性后写 recursive:true 必须按最终生效值拦截'
+  );
+  assert.equal(
+    RiskDetector.evaluateSingleToolCall(
+      'js_repl',
+      "const fs = require('node:fs'); fs.rmSync('./dist/tmp.txt', { recursive: false, force: true });"
+    ),
+    null,
+    '明确最终为 recursive:false 且无后续覆盖时不得误报'
+  );
+
+  // 3. [P2] 混合 Codex 日志反向写入：先写 token_count，再写不同时间戳且不带 thread_token_usage 的 token_usage_record
+  const codexRevDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-codex-rev-'));
+  try {
+    const revFile = path.join(codexRevDir, 'rollout-2026-11-29T10-00-00-rev1.jsonl');
+    fs.writeFileSync(
+      revFile,
+      [
+        JSON.stringify({ timestamp: '2026-11-29T10:00:00Z', type: 'session_meta', payload: { id: 'rev1', cwd: '/w/app' } }),
+        // 历史轮次：1100 tokens
+        JSON.stringify({
+          timestamp: '2026-11-29T10:05:00Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 0, output_tokens: 100 } },
+          },
+        }),
+        JSON.stringify({ timestamp: '2026-11-30T10:04:59Z', type: 'turn_context', payload: { cwd: '/w/app' } }),
+        // 本轮先写累计 token_count(1500, 150) -> 增量 550
+        JSON.stringify({
+          timestamp: '2026-11-30T10:05:00Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: { total_token_usage: { input_tokens: 1500, cached_input_tokens: 0, output_tokens: 150 } },
+          },
+        }),
+        // 随后写入时间戳不同、且不带 thread_token_usage 的同笔 token_usage_record(500, 50)
+        JSON.stringify({
+          timestamp: '2026-11-30T10:05:08Z',
+          type: 'token_usage_record',
+          payload: {
+            response_id: 'resp-rev-1',
+            usage: { input_tokens: 500, cached_input_tokens: 0, output_tokens: 50 },
+          },
+        }),
+      ].join('\n')
+    );
+    const parsedRev = new CodexLogParser(codexRevDir).parseSessionFile(revFile, new Map());
+    assert.ok(parsedRev);
+    const [assembledRev] = CodexSessionAssembler.assemble([parsedRev], 3);
+    assert.equal(assembledRev.totalTokens, 1650, '先写 token_count 再写不同时间戳 token_usage_record 应精确去重为 1650 而非 2200');
+    assert.equal(assembledRev.dailyBuckets?.length, 2);
+
+    // 验证无 turn_context 分隔但同日本轮紧随其后的反向顺序同样精确去重为 1650
+    const revNoTurnFile = path.join(codexRevDir, 'rollout-2026-11-29T10-00-00-rev2.jsonl');
+    fs.writeFileSync(
+      revNoTurnFile,
+      [
+        JSON.stringify({ timestamp: '2026-11-29T10:00:00Z', type: 'session_meta', payload: { id: 'rev2', cwd: '/w/app' } }),
+        JSON.stringify({
+          timestamp: '2026-11-29T10:05:00Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 0, output_tokens: 100 } },
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-11-30T10:05:00Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: { total_token_usage: { input_tokens: 1500, cached_input_tokens: 0, output_tokens: 150 } },
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-11-30T10:05:12Z',
+          type: 'token_usage_record',
+          payload: {
+            response_id: 'resp-rev-2',
+            usage: { input_tokens: 500, cached_input_tokens: 0, output_tokens: 50 },
+          },
+        }),
+      ].join('\n')
+    );
+    const parsedRevNoTurn = new CodexLogParser(codexRevDir).parseSessionFile(revNoTurnFile, new Map());
+    assert.ok(parsedRevNoTurn);
+    const [assembledRevNoTurn] = CodexSessionAssembler.assemble([parsedRevNoTurn], 3);
+    assert.equal(assembledRevNoTurn.totalTokens, 1650);
+  } finally {
+    fs.rmSync(codexRevDir, { recursive: true, force: true });
+  }
+
+  // 4. 真实 HookRunner -> HTTP 链路复现核验
+  const srvTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-p48-e2e-'));
+  const fw = new FirewallService(srvTmp);
+  fw.updatePolicy({ interceptMode: 'block' });
+  const srv = new WardenServer(process.cwd(), undefined, fw);
+  const port = await srv.start(0);
+
+  const runHook = (stdinObj: Record<string, unknown>): Promise<number> =>
+    new Promise((resolve, reject) => {
+      const cliJs = path.resolve(process.cwd(), 'dist-server/cli/warden.js');
+      const child = spawn(process.execPath, [cliJs, 'hook'], {
+        env: { ...process.env, WARDEN_PORT: String(port) },
+        stdio: ['pipe', 'ignore', 'pipe'],
+      });
+      child.on('error', reject);
+      child.on('close', (code) => resolve(code ?? 1));
+      child.stdin.end(JSON.stringify(stdinObj));
+    });
+
+  try {
+    assert.equal(
+      await runHook({
+        tool_name: 'js_repl',
+        tool_input: `for (const c of [${safe16Cmds}, 'rm -rf ./dist']) { tools.exec_command(c); }`,
+      }),
+      2
+    );
+    assert.equal(
+      await runHook({
+        tool_name: 'js_repl',
+        tool_input:
+          "const fs = require('node:fs'); const options={recursive:true,force:true}; fs.rmSync('./dist',{recursive:false,...options});",
+      }),
+      2
+    );
+  } finally {
+    await srv.stop();
+    fs.rmSync(srvTmp, { recursive: true, force: true });
+  }
+});

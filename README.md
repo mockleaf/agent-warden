@@ -103,7 +103,7 @@ All targets use the standard `PreToolUse` command hook protocol (`exit 2` + `std
 ## Development
 
 ```bash
-pnpm test          # strict TypeScript build + 47 unit & integration suites
+pnpm test          # strict TypeScript build + 48 unit & integration suites
 pnpm run dev       # backend + Vite hot reload
 pnpm run dist      # package native desktop installer locally
 ```

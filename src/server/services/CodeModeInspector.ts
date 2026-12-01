@@ -428,13 +428,18 @@ export class CodeModeInspector {
     const mergeIntoMap = (map: Map<string, EvaluatedExpr>, key: string, val: EvaluatedExpr) => {
       const prev = map.get(key);
       if (!prev) {
-        map.set(key, { values: [...val.values], hasUnknownPart: val.hasUnknownPart });
+        const overflowed = val.values.length > 16;
+        map.set(key, {
+          values: val.values.slice(0, 16),
+          hasUnknownPart: val.hasUnknownPart || overflowed,
+        });
         return;
       }
-      const mergedVals = Array.from(new Set([...prev.values, ...val.values])).slice(0, 16);
+      const uniqueMerged = Array.from(new Set([...prev.values, ...val.values]));
+      const overflowed = uniqueMerged.length > 16;
       map.set(key, {
-        values: mergedVals,
-        hasUnknownPart: prev.hasUnknownPart || val.hasUnknownPart,
+        values: uniqueMerged.slice(0, 16),
+        hasUnknownPart: prev.hasUnknownPart || val.hasUnknownPart || overflowed,
       });
     };
 
@@ -474,10 +479,10 @@ export class CodeModeInspector {
       }
     };
 
-    const evaluateArrayArg = (
+    const evaluateArrayItems = (
       arrTokens: JsToken[],
       lookupVar: (name: string) => EvaluatedExpr
-    ): { elements: string[]; unresolved: boolean } => {
+    ): { itemEvals: EvaluatedExpr[]; unresolved: boolean } => {
       let inner: JsToken[] | null = null;
       if (
         arrTokens.length >= 2 &&
@@ -493,29 +498,28 @@ export class CodeModeInspector {
         }
       }
       if (!inner) {
-        return { elements: [], unresolved: true };
+        return { itemEvals: [], unresolved: true };
       }
       if (inner.length === 0) {
-        return { elements: [], unresolved: false };
+        return { itemEvals: [], unresolved: false };
       }
       const groups = CodeModeInspector.splitTopLevelTokens(inner, ',');
-      const elements: string[] = [];
+      const itemEvals: EvaluatedExpr[] = [];
       let unresolved = false;
       for (const g of groups) {
         if (g.length === 0) continue;
         if (g[0].type === 'punct' && g[0].value === '...') {
           unresolved = true;
+          itemEvals.push({ values: ['__warden_dyn__'], hasUnknownPart: true });
           continue;
         }
         const ev = CodeModeInspector.evaluateExprTokens(g, lookupVar);
         if (ev.hasUnknownPart || ev.values.length === 0) {
           unresolved = true;
-          elements.push(ev.values[0] ?? '__warden_dyn__');
-        } else {
-          elements.push(ev.values[0]);
         }
+        itemEvals.push(ev);
       }
-      return { elements, unresolved };
+      return { itemEvals, unresolved };
     };
 
     const processResolvedCall = (
@@ -561,8 +565,11 @@ export class CodeModeInspector {
         if (!firstIsObj) {
           const exeEval = CodeModeInspector.evaluateExprTokens(firstArgTokens, lookupVar);
           let unresolved = exeEval.hasUnknownPart || exeEval.values.length === 0;
+          let combinedCmd: EvaluatedExpr = {
+            values: exeEval.values.length > 0 ? exeEval.values : ['__warden_dyn__'],
+            hasUnknownPart: unresolved,
+          };
           const secondArg = effectiveGroups[1] ?? [];
-          let argTail = '';
           if (secondArg.length > 0) {
             const secondIsOptionsObj =
               secondArg[0]?.type === 'punct' &&
@@ -573,15 +580,22 @@ export class CodeModeInspector {
               secondArg[0].type === 'ident' &&
               (secondArg[0].value === 'undefined' || secondArg[0].value === 'null');
             if (!secondIsOptionsObj && !secondIsNullish) {
-              const arrRes = evaluateArrayArg(secondArg, lookupVar);
+              const arrRes = evaluateArrayItems(secondArg, lookupVar);
               if (arrRes.unresolved) unresolved = true;
-              if (arrRes.elements.length > 0) {
-                argTail = ' ' + arrRes.elements.join(' ');
+              for (const itemEv of arrRes.itemEvals) {
+                const withSpace = CodeModeInspector.concatEvaluated(
+                  { values: [' '], hasUnknownPart: false },
+                  itemEv
+                );
+                combinedCmd = CodeModeInspector.concatEvaluated(combinedCmd, withSpace);
               }
+              if (combinedCmd.hasUnknownPart) unresolved = true;
             }
           }
-          for (const exeVal of exeEval.values) {
-            commands.push(`${exeVal}${argTail}`.trim());
+          if (exeEval.values.length > 0) {
+            for (const cmdVal of combinedCmd.values) {
+              commands.push(cmdVal.trim());
+            }
           }
           if (unresolved) hasUnresolvedDynamicExec = true;
           return;
@@ -971,9 +985,10 @@ export class CodeModeInspector {
           const pre = dc.preCallEnv.get(name);
           const mut = poppedFrame.mutatedInLoop.get(name);
           if (pre && mut) {
+            const uniqueMerged = Array.from(new Set([...pre.values, ...mut.values]));
             return {
-              values: Array.from(new Set([...pre.values, ...mut.values])).slice(0, 16),
-              hasUnknownPart: pre.hasUnknownPart || mut.hasUnknownPart,
+              values: uniqueMerged.slice(0, 16),
+              hasUnknownPart: pre.hasUnknownPart || mut.hasUnknownPart || uniqueMerged.length > 16,
             };
           }
           return mut ?? pre ?? { values: [], hasUnknownPart: true };
@@ -1225,11 +1240,33 @@ export class CodeModeInspector {
             if (rhsHeaderTokens.length === 1 && rhsHeaderTokens[0].type === 'ident') {
               safeReadObjArrTokenIndices.add(forOpenParenIdx + 1 + ofOrInIdx + 1);
             }
-            const arrCheck = evaluateArrayArg(rhsHeaderTokens, (n) => seqEnv.get(n) ?? { values: [], hasUnknownPart: true });
-            if (!arrCheck.unresolved && arrCheck.elements.length > 0) {
-              iterVal = { values: arrCheck.elements.slice(0, 16), hasUnknownPart: false };
-            } else if (arrCheck.elements.length > 0) {
-              iterVal = { values: arrCheck.elements.slice(0, 16), hasUnknownPart: true };
+            const arrCheck = evaluateArrayItems(
+              rhsHeaderTokens,
+              (n) => seqEnv.get(n) ?? { values: [], hasUnknownPart: true }
+            );
+            const allValues: string[] = [];
+            const seenIter = new Set<string>();
+            let iterUnknown = arrCheck.unresolved;
+            for (const itemEv of arrCheck.itemEvals) {
+              if (itemEv.hasUnknownPart || itemEv.values.length === 0) {
+                iterUnknown = true;
+              }
+              for (const v of itemEv.values) {
+                if (!seenIter.has(v)) {
+                  seenIter.add(v);
+                  if (allValues.length < 16) {
+                    allValues.push(v);
+                  } else {
+                    iterUnknown = true;
+                  }
+                }
+              }
+            }
+            if (allValues.length > 0 || !arrCheck.unresolved) {
+              iterVal = {
+                values: allValues,
+                hasUnknownPart: iterUnknown || allValues.length === 0,
+              };
             }
           }
           const saved = new Map<string, EvaluatedExpr | undefined>();
@@ -2097,38 +2134,59 @@ export class CodeModeInspector {
     optTokens: JsToken[],
     lookupVar: (name: string) => EvaluatedExpr
   ): boolean {
-    if (optTokens.length === 0) return false;
+    const unwrapped = CodeModeInspector.unwrapExprWrappers(optTokens);
+    if (unwrapped.length === 0) return false;
     if (
-      optTokens[0].type === 'punct' &&
-      optTokens[0].value === '{' &&
-      optTokens[optTokens.length - 1].value === '}'
+      unwrapped.length === 1 &&
+      unwrapped[0].type === 'ident' &&
+      (unwrapped[0].value === 'undefined' || unwrapped[0].value === 'null')
     ) {
-      const props = CodeModeInspector.splitTopLevelTokens(optTokens.slice(1, -1), ',');
+      return false;
+    }
+    if (
+      unwrapped[0].type === 'punct' &&
+      unwrapped[0].value === '{' &&
+      CodeModeInspector.findMatchingBracketOrBrace(unwrapped, 0) === unwrapped.length - 1
+    ) {
+      const props = CodeModeInspector.splitTopLevelTokens(unwrapped.slice(1, -1), ',');
+      let mayBeRecursive = false;
       for (const p of props) {
         if (p.length === 0) continue;
-        if (p[0].value === '...' || p[0].value === '[') return true;
+        // 按 JS 属性求值顺序从左到右追踪最终生效状态：后续出现展开 `...options` 或计算属性 `[k]` 时可能覆盖先前的 `recursive: false`
+        if (p[0].value === '...' || p[0].value === '[') {
+          mayBeRecursive = true;
+          continue;
+        }
         const colon = CodeModeInspector.findTopLevelPunct(p, ':');
         if (colon === -1) {
-          if (p.length === 1 && p[0].type === 'ident' && p[0].value === 'recursive') return true;
-          if (p.length > 1) {
+          if (p.length === 1 && p[0].type === 'ident' && p[0].value === 'recursive') {
+            const ev = lookupVar('recursive');
+            const definitelyFalse =
+              !ev.hasUnknownPart && ev.values.length === 1 && ev.values[0] === 'false';
+            mayBeRecursive = !definitelyFalse;
+          } else if (p.length > 1) {
             const accIdx = p[0]?.type === 'ident' && (p[0].value === 'get' || p[0].value === 'async') ? 1 : 0;
             const kTok = p[accIdx];
-            if (!kTok || kTok.value === '[' || kTok.value === 'recursive') return true;
+            if (!kTok || kTok.value === '[' || kTok.value === 'recursive') {
+              mayBeRecursive = true;
+            }
           }
         } else {
           const kName = p[0].type === 'ident' || p[0].type === 'string' ? p[0].value : '';
           if (kName === 'recursive') {
-            const vToks = p.slice(colon + 1);
+            const vToks = CodeModeInspector.unwrapExprWrappers(p.slice(colon + 1));
             if (vToks.length === 1 && vToks[0].type === 'ident' && vToks[0].value === 'false') {
-              return false;
+              mayBeRecursive = false;
+            } else {
+              const ev = CodeModeInspector.evaluateExprTokens(vToks, lookupVar);
+              const definitelyFalse =
+                !ev.hasUnknownPart && ev.values.length === 1 && ev.values[0] === 'false';
+              mayBeRecursive = !definitelyFalse;
             }
-            const ev = CodeModeInspector.evaluateExprTokens(vToks, lookupVar);
-            if (ev.values.length === 1 && ev.values[0] === 'false' && !ev.hasUnknownPart) return false;
-            return true;
           }
         }
       }
-      return false;
+      return mayBeRecursive;
     }
     return true;
   }
@@ -4790,14 +4848,15 @@ export class CodeModeInspector {
         const realColon = qIdx + 1 + colonIdx;
         const a = CodeModeInspector.evaluateExprTokens(tokens.slice(qIdx + 1, realColon), lookupVar, depth + 1);
         const b = CodeModeInspector.evaluateExprTokens(tokens.slice(realColon + 1), lookupVar, depth + 1);
+        const uniqueMerged = Array.from(new Set([...a.values, ...b.values]));
         return {
-          values: Array.from(new Set([...a.values, ...b.values])).slice(0, 16),
-          hasUnknownPart: a.hasUnknownPart || b.hasUnknownPart,
+          values: uniqueMerged.slice(0, 16),
+          hasUnknownPart: a.hasUnknownPart || b.hasUnknownPart || uniqueMerged.length > 16,
         };
       }
     }
 
-    // 2. 扁平化逻辑或 / 空值合并链 a || b || c ?? d（单遍拆分循环求值，彻底杜绝数千层右递归引发 RangeError 崩溃）
+    // 2. 扁平化逻辑或 / 空值合并链 a || b || c ?? d（单遍拆分循环求值，超 16 项上限严格标记 hasUnknownPart 防止候选值截断漏检）
     const coalGroups = CodeModeInspector.splitTopLevelLogicalOrCoal(tokens);
     if (coalGroups.length > 1) {
       const mergedValues: string[] = [];
@@ -4807,9 +4866,13 @@ export class CodeModeInspector {
         const sub = CodeModeInspector.evaluateExprTokens(part, lookupVar, depth + 1);
         if (sub.hasUnknownPart) hasUnknown = true;
         for (const v of sub.values) {
-          if (!seenValues.has(v) && mergedValues.length < 16) {
+          if (!seenValues.has(v)) {
             seenValues.add(v);
-            mergedValues.push(v);
+            if (mergedValues.length < 16) {
+              mergedValues.push(v);
+            } else {
+              hasUnknown = true;
+            }
           }
         }
       }
@@ -4827,7 +4890,7 @@ export class CodeModeInspector {
       return acc;
     }
 
-    // 4. 数组字面量 .join(sep)
+    // 4. 数组字面量 .join(sep)（完整展开元素与分隔符多候选组合，超上限自动通过 concatEvaluated 标记 hasUnknownPart）
     if (tokens.length >= 5 && tokens[0].type === 'punct' && tokens[0].value === '[') {
       const closeBracket = CodeModeInspector.findMatchingBracketOrBrace(tokens, 0);
       if (
@@ -4843,22 +4906,39 @@ export class CodeModeInspector {
           sepTokens.length === 0
             ? { values: [','], hasUnknownPart: false }
             : CodeModeInspector.evaluateExprTokens(sepTokens, lookupVar, depth + 1);
-        const elemGroups = CodeModeInspector.splitTopLevelTokens(tokens.slice(1, closeBracket), ',');
-        let hasUnknown = sepEval.hasUnknownPart;
-        const sep = sepEval.values[0] ?? ' ';
-        const elemStrs: string[] = [];
-        for (const eg of elemGroups) {
-          if (eg.length === 0) continue;
-          if (eg[0].value === '...') {
-            hasUnknown = true;
-            elemStrs.push('__warden_dyn__');
-            continue;
-          }
-          const ev = CodeModeInspector.evaluateExprTokens(eg, lookupVar, depth + 1);
-          if (ev.hasUnknownPart || ev.values.length === 0) hasUnknown = true;
-          elemStrs.push(ev.values[0] ?? '__warden_dyn__');
+        const rawGroups = CodeModeInspector.splitTopLevelTokens(tokens.slice(1, closeBracket), ',');
+        const elemGroups =
+          rawGroups.length > 0 && rawGroups[rawGroups.length - 1].length === 0
+            ? rawGroups.slice(0, -1)
+            : rawGroups;
+        if (elemGroups.length === 0 || (elemGroups.length === 1 && elemGroups[0].length === 0)) {
+          return { values: [''], hasUnknownPart: sepEval.hasUnknownPart || sepEval.values.length === 0 };
         }
-        return { values: [elemStrs.join(sep)], hasUnknownPart: hasUnknown };
+        let acc: EvaluatedExpr | null = null;
+        for (const eg of elemGroups) {
+          let itemEv: EvaluatedExpr;
+          if (eg.length === 0) {
+            itemEv = { values: [''], hasUnknownPart: false };
+          } else if (eg[0].value === '...') {
+            itemEv = { values: ['__warden_dyn__'], hasUnknownPart: true };
+          } else {
+            itemEv = CodeModeInspector.evaluateExprTokens(eg, lookupVar, depth + 1);
+          }
+          if (acc === null) {
+            acc = {
+              values: itemEv.values.length > 0 ? itemEv.values : ['__warden_dyn__'],
+              hasUnknownPart:
+                itemEv.hasUnknownPart ||
+                itemEv.values.length === 0 ||
+                sepEval.hasUnknownPart ||
+                sepEval.values.length === 0,
+            };
+          } else {
+            const withSep = CodeModeInspector.concatEvaluated(acc, sepEval);
+            acc = CodeModeInspector.concatEvaluated(withSep, itemEv);
+          }
+        }
+        return acc ?? { values: [''], hasUnknownPart: sepEval.hasUnknownPart };
       }
     }
 
@@ -4922,15 +5002,24 @@ export class CodeModeInspector {
     const lVals = left.values.length > 0 ? left.values : ['__warden_dyn__'];
     const rVals = right.values.length > 0 ? right.values : ['__warden_dyn__'];
     const combined: string[] = [];
+    let overflowed = false;
     for (const lv of lVals) {
       for (const rv of rVals) {
-        if (combined.length < 16) combined.push(lv + rv);
+        if (combined.length < 16) {
+          combined.push(lv + rv);
+        } else {
+          overflowed = true;
+        }
       }
     }
     return {
       values: combined,
       hasUnknownPart:
-        left.hasUnknownPart || right.hasUnknownPart || left.values.length === 0 || right.values.length === 0,
+        overflowed ||
+        left.hasUnknownPart ||
+        right.hasUnknownPart ||
+        left.values.length === 0 ||
+        right.values.length === 0,
     };
   }
 

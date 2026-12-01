@@ -204,6 +204,11 @@ export class CodexLogParser {
               seenInFile.add(record.dedupKey);
               peakContextTokens = Math.max(peakContextTokens, record.input);
 
+              const sameDayOrMissingTs =
+                !ts ||
+                !lastTurnLegacySlot?.ts ||
+                FileScanHelper.toLocalDateKey(ts) === FileScanHelper.toLocalDateKey(lastTurnLegacySlot.ts);
+
               const matchesPrecedingLegacyInTurn =
                 lastTurnLegacySlot !== null &&
                 lastTurnLegacySlot.turnIdx === turnCount &&
@@ -217,8 +222,7 @@ export class CodexLogParser {
                     lastTurnLegacySlot.cached === record.cached &&
                     lastTurnLegacySlot.output === record.output &&
                     lastTurnLegacySlot.reasoning === record.reasoning &&
-                    Boolean(ts) &&
-                    ts === lastTurnLegacySlot.ts));
+                    sameDayOrMissingTs));
 
               if (matchesPrecedingLegacyInTurn && lastTurnLegacySlot) {
                 usages[lastTurnLegacySlot.usageIdx] = record;
@@ -306,6 +310,9 @@ export class CodexLogParser {
           }
         } else if (type === 'response_item') {
           const itemType = payload.type;
+          if (itemType === 'message' && payload.role === 'user') {
+            lastTurnLegacySlot = null;
+          }
           if (itemType === 'message' && payload.role === 'user' && !firstUserPrompt && Array.isArray(payload.content)) {
             for (const block of payload.content as Array<Record<string, unknown>>) {
               if (typeof block.text === 'string') {
