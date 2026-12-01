@@ -146,8 +146,26 @@ export class PricingCalculator {
       return { inputPerMillion: 2.0, cachedInputPerMillion: 0.25, outputPerMillion: 10.0, contextWindow: 1_000_000 };
     }
     // 覆盖 gpt-5.x / gpt-6.x / codex / o 系列等 OpenAI 模型
-    if (/\bgpt-|codex|\bo[1-9]\b/.test(normalized)) {
+    if (/\bgpt-|codex|\bo[1-9]/.test(normalized)) {
       return { inputPerMillion: 2.0, cachedInputPerMillion: 0.5, outputPerMillion: 8.0, contextWindow: 272_000 };
+    }
+    if (normalized.includes('deepseek')) {
+      return { inputPerMillion: 0.55, cachedInputPerMillion: 0.14, outputPerMillion: 2.19, contextWindow: 128_000 };
+    }
+    if (normalized.includes('qwen') || normalized.includes('qwq')) {
+      return { inputPerMillion: 0.8, cachedInputPerMillion: 0.2, outputPerMillion: 3.2, contextWindow: 131_072 };
+    }
+    if (normalized.includes('kimi') || normalized.includes('moonshot')) {
+      return { inputPerMillion: 0.85, cachedInputPerMillion: 0.2, outputPerMillion: 3.0, contextWindow: 256_000 };
+    }
+    if (normalized.includes('glm') || normalized.includes('zcode')) {
+      return { inputPerMillion: 0.7, cachedInputPerMillion: 0.18, outputPerMillion: 2.8, contextWindow: 128_000 };
+    }
+    if (normalized.includes('grok')) {
+      return { inputPerMillion: 3.0, cachedInputPerMillion: 0.75, outputPerMillion: 15.0, contextWindow: 256_000 };
+    }
+    if (normalized.includes('mistral') || normalized.includes('codestral') || normalized.includes('devstral')) {
+      return { inputPerMillion: 0.6, cachedInputPerMillion: 0.15, outputPerMillion: 1.8, contextWindow: 256_000 };
     }
 
     // 兜底通用主流大模型均价
@@ -155,12 +173,9 @@ export class PricingCalculator {
   }
 
   /**
-   * 计算估算花费与缓存命中省下的金额
-   * @param uncachedInputTokens 未命中缓存的新增输入字数
-   * @param cachedInputTokens 命中缓存复用的输入字数
-   * @param outputTokens 模型生成（含思考推理）输出字数
+   * 计算未提前四舍五入的精确浮点花费与缓存节省（用于多轮累加，防止轻量模型单步低于 $0.00005 被过早抹零）
    */
-  public static calculateCost(
+  public static calculateRawCost(
     modelName: string,
     uncachedInputTokens: number,
     cachedInputTokens: number,
@@ -175,14 +190,38 @@ export class PricingCalculator {
     const cachedCost = (safeCached / 1_000_000) * rate.cachedInputPerMillion;
     const outputCost = (safeOutput / 1_000_000) * rate.outputPerMillion;
 
-    // 如果没有缓存复用，这部分输入原本需要按全价计费
     const savedRate = Math.max(0, rate.inputPerMillion - rate.cachedInputPerMillion);
     const cacheSavedUsd = (safeCached / 1_000_000) * savedRate;
 
     return {
-      estimatedCostUsd: Number((inputCost + cachedCost + outputCost).toFixed(4)),
-      cacheSavedUsd: Number(cacheSavedUsd.toFixed(4)),
+      estimatedCostUsd: inputCost + cachedCost + outputCost,
+      cacheSavedUsd,
       contextWindowLimit: rate.contextWindow,
+    };
+  }
+
+  /**
+   * 计算估算花费与缓存命中省下的金额（四舍五入至 4 位小数）
+   * @param uncachedInputTokens 未命中缓存的新增输入字数
+   * @param cachedInputTokens 命中缓存复用的输入字数
+   * @param outputTokens 模型生成（含思考推理）输出字数
+   */
+  public static calculateCost(
+    modelName: string,
+    uncachedInputTokens: number,
+    cachedInputTokens: number,
+    outputTokens: number
+  ): { estimatedCostUsd: number; cacheSavedUsd: number; contextWindowLimit: number } {
+    const raw = PricingCalculator.calculateRawCost(
+      modelName,
+      uncachedInputTokens,
+      cachedInputTokens,
+      outputTokens
+    );
+    return {
+      estimatedCostUsd: Number(raw.estimatedCostUsd.toFixed(4)),
+      cacheSavedUsd: Number(raw.cacheSavedUsd.toFixed(4)),
+      contextWindowLimit: raw.contextWindowLimit,
     };
   }
 }

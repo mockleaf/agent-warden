@@ -60,13 +60,13 @@ pnpm start         # 在浏览器打开本地控制台
 
 ## 核心功能
 
-- **零配置历史账单扫描**：自动读取 `~/.codex`（含 `archived_sessions` 归档会话）、`~/.claude`、`~/.gemini/antigravity`，展示估算花费、缓存命中节省、吃额度项目排行与近 14 天本地自然日趋势图；Codex 分叉子会话与 Claude 多行流式消息自动跨记录去重，绝不重复计费。
+- **对齐 Orca 全生态 30 款工具扫描与厂商开关**：覆盖 `Claude Code`、`OpenAI Codex`、`Antigravity / Gemini`、`Cursor`、`OpenCode`（SQLite）、`GitHub Copilot`、`Cline / Kilo / Roo`、`CodeBuddy`、`Qoder`、`Qwen Code`、`ZCode`、`Kimi`、`Trae`、`Grok`、`Devin`、`Factory Droid`、`Kiro`、`OMP`、`Pi`、`OpenClaw`、`Hermes`、`Goose`、`Continue`、`Aider` 等，支持按厂商/单工具自由开关，以及总览页多维时间筛选（今日 / 近 7 天 / 近 14 天 / 近 30 天 / 全部时间）。
 - **死循环重试熔断**：同一工具连续 N 次（默认 3 次）提交完全相同的实质性参数时自动拉闸；自动忽略轮询等待工具，人工点“放行”后重新起算计数。
 - **敏感凭证防外发与自动打码**：拦截对 `.env*`、SSH 私钥、`auth.json`、`~/.aws/credentials`、`~/.kube/config`、`.npmrc`、`*.pem` 的访问；API 密钥、数据库连接串密码与私钥块在落盘展示前全部本机打码（`***REDACTED***`）。
 - **线性时间（`O(N)`）高危命令拦截**：精准识别 `rm -rf`（含 `rm ./dist -rf`）、`git reset --hard`、`git push --force` / `+main`（放行安全的 `--force-with-lease`）、`DROP/TRUNCATE`、`chmod -R 777`、`mkfs`/`dd`、`xargs` / `find -exec` 及 `bash -lc "..."` / `"$(...)"` 嵌套子命令；只检查命令执行工具，写代码或提交说明里“提到”这些词绝不误报。
 - **15 秒读秒挂起审批**：拦截瞬间暂停 AI 进程并弹出倒计时确认窗（超时或终端 `Ctrl+C` 中断自动收敛拦截），也可切换为全自动静默拦截。
 - **晒图战报卡生成**：一键导出高清暗黑风战报 PNG 或复制到剪贴板，默认隐藏真实项目目录名防泄密。
-- **中 / 英双语界面一键切换**。
+- **跟随系统 / 浅色 / 深色三态主题、超宽全屏自适应布局与中英双语切换**。
 
 > [!NOTE]
 > 金额是**估算值**，不是官方账单。内置单价只是粗略默认值，随时可在 `~/.agent-warden/pricing.json` 按模型自定义覆盖（下次点击扫描立即热生效）：

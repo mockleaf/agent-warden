@@ -1,30 +1,75 @@
+import crypto from 'node:crypto';
 import { SessionDailyBucket, SessionSummary } from '../../shared/types.js';
 import { CodexRawSession } from './CodexLogParser.js';
 import { FileScanHelper } from './FileScanHelper.js';
 import { PricingCalculator } from './PricingCalculator.js';
-import { RiskDetector, ToolCallSample } from './RiskDetector.js';
+import { ToolCallSample } from './RiskDetector.js';
+import { SessionRiskTracker } from './SessionRiskTracker.js';
 
 /**
- * Codex 会话账单组装器：跨文件按 response_id / call_id 全局去重，并按每条记录自身时间戳拆分每日消耗
+ * Codex 会话账单组装器：
+ * 按 rootSessionId 分叉树隔离 response_id / call_id 去重（防止兼容模型跨无关会话共用 call_0 吞掉高危工具风险），
+ * 并按每条记录自身时间戳拆分每日消耗。
  */
 export class CodexSessionAssembler {
   private static readonly ACTIVE_WINDOW_MS = 15 * 60 * 1000;
 
-  /**
-   * 将所有 Codex 原始文件素材组装为标准会话摘要（父会话优先认领共享记录，子分叉只计自身新增部分）
-   */
-  public static assemble(raws: CodexRawSession[], loopThreshold: number): SessionSummary[] {
+  public static assemble(
+    raws: CodexRawSession[],
+    loopThreshold: number,
+    latestTitleMap?: Map<string, string>
+  ): SessionSummary[] {
+    // 沿 sessionId -> rootSessionId 父链向上收敛至最终根 ID 与分叉深度，彻底解决 A -> B -> C 多级分叉重复计费
+    const parentLink = new Map<string, string>();
+    for (const r of raws) {
+      if (r.rootSessionId && r.rootSessionId !== r.sessionId) {
+        parentLink.set(r.sessionId, r.rootSessionId);
+      }
+    }
+    const resolveTreeMeta = (raw: CodexRawSession): { ultimateRootId: string; depth: number } => {
+      let cur = raw.rootSessionId || raw.sessionId;
+      let depth = raw.isFork ? 1 : 0;
+      const visited = new Set<string>([raw.sessionId, cur]);
+      while (parentLink.has(cur)) {
+        const next = parentLink.get(cur)!;
+        if (visited.has(next)) break;
+        visited.add(next);
+        cur = next;
+        depth += 1;
+      }
+      return { ultimateRootId: cur, depth };
+    };
+    const metaByRaw = new Map<CodexRawSession, { ultimateRootId: string; depth: number }>();
+    for (const r of raws) {
+      metaByRaw.set(r, resolveTreeMeta(r));
+    }
+
     const ordered = [...raws].sort((a, b) => {
+      const ma = metaByRaw.get(a)!;
+      const mb = metaByRaw.get(b)!;
+      if (ma.depth !== mb.depth) return ma.depth - mb.depth;
       if (a.isFork !== b.isFork) return a.isFork ? 1 : -1;
       const byTime = a.startedAt.localeCompare(b.startedAt);
       return byTime !== 0 ? byTime : a.fileStem.localeCompare(b.fileStem);
     });
 
-    const seenUsage = new Set<string>();
-    const seenCalls = new Set<string>();
+    const seenUsageByTree = new Map<string, Set<string>>();
+    const seenCallsByTree = new Map<string, Set<string>>();
     const results: SessionSummary[] = [];
 
     for (const raw of ordered) {
+      const treeKey = metaByRaw.get(raw)!.ultimateRootId;
+      let seenUsage = seenUsageByTree.get(treeKey);
+      if (!seenUsage) {
+        seenUsage = new Set<string>();
+        seenUsageByTree.set(treeKey, seenUsage);
+      }
+      let seenCalls = seenCallsByTree.get(treeKey);
+      if (!seenCalls) {
+        seenCalls = new Set<string>();
+        seenCallsByTree.set(treeKey, seenCalls);
+      }
+
       let input = raw.truncationGap.input;
       let cached = raw.truncationGap.cached;
       let output = raw.truncationGap.output;
@@ -36,25 +81,18 @@ export class CodexSessionAssembler {
       const addBucket = (dateIso: string, usedModel: string, inp: number, cac: number, out: number) => {
         if (inp + out <= 0) return;
         const uncachedPart = Math.max(0, inp - cac);
-        const stepCost = PricingCalculator.calculateCost(usedModel, uncachedPart, cac, out);
+        const stepCost = PricingCalculator.calculateRawCost(usedModel, uncachedPart, cac, out);
         totalCostUsd += stepCost.estimatedCostUsd;
         totalSavedUsd += stepCost.cacheSavedUsd;
 
         const dayKey = FileScanHelper.toLocalDateKey(dateIso) || FileScanHelper.toLocalDateKey(raw.updatedAt);
-        if (!dayKey) return;
-        const existing = bucketMap.get(dayKey);
-        if (existing) {
-          existing.tokens += inp + out;
-          existing.costUsd = Number((existing.costUsd + stepCost.estimatedCostUsd).toFixed(4));
-          existing.savedUsd = Number((existing.savedUsd + stepCost.cacheSavedUsd).toFixed(4));
-        } else {
-          bucketMap.set(dayKey, {
-            date: dayKey,
-            tokens: inp + out,
-            costUsd: stepCost.estimatedCostUsd,
-            savedUsd: stepCost.cacheSavedUsd,
-          });
-        }
+        FileScanHelper.appendDailyBucket(
+          bucketMap,
+          dayKey,
+          inp + out,
+          stepCost.estimatedCostUsd,
+          stepCost.cacheSavedUsd
+        );
       };
 
       if (raw.truncationGap.input + raw.truncationGap.output > 0) {
@@ -78,7 +116,8 @@ export class CodexSessionAssembler {
       }
 
       const ownCalls: ToolCallSample[] = raw.toolCalls.filter((c) => {
-        const key = c.callId || `${c.timestamp}|${c.toolName}|${c.rawInput.slice(0, 200)}`;
+        const inputDigest = crypto.createHash('sha1').update(c.rawInput).digest('hex');
+        const key = c.callId || `${c.timestamp}|${c.toolName}|${inputDigest}`;
         if (seenCalls.has(key)) return false;
         seenCalls.add(key);
         return true;
@@ -86,11 +125,34 @@ export class CodexSessionAssembler {
 
       const rateInfo = PricingCalculator.getRateForModel(raw.model);
       const projectName = FileScanHelper.extractProjectName(raw.projectPath);
+      const liveThreadTitle = latestTitleMap?.get(raw.sessionId) || latestTitleMap?.get(raw.rootSessionId);
+      const resolvedTitle = liveThreadTitle
+        ? FileScanHelper.cleanTitle(liveThreadTitle, `Codex · ${projectName}`)
+        : raw.title;
+
+      const riskTracker = new SessionRiskTracker(raw.sessionId, 'codex', loopThreshold);
+      for (const c of ownCalls) {
+        riskTracker.consume(
+          c.toolName,
+          c.rawInput,
+          c.timestamp,
+          c.fingerprint,
+          c.precomputedRisks,
+          c.redactedPreview
+        );
+      }
+      const finalizedRisks = riskTracker.finalizeSummaryFields(projectName, raw.sessionId);
+
+      const finalizedBuckets = Array.from(bucketMap.values()).map((b) => ({
+        ...b,
+        costUsd: Number(b.costUsd.toFixed(4)),
+        savedUsd: Number(b.savedUsd.toFixed(4)),
+      }));
 
       results.push({
         id: raw.sessionId,
         provider: 'codex',
-        title: raw.title,
+        title: resolvedTitle,
         projectPath: raw.projectPath,
         projectName,
         model: raw.model,
@@ -104,18 +166,13 @@ export class CodexSessionAssembler {
         outputTokens: output,
         reasoningTokens: reasoning,
         totalTokens: input + output,
-        contextWindowLimit: raw.contextWindowLimit || rateInfo.contextWindow,
+        contextWindowLimit: raw.contextWindowLimit > 0 ? raw.contextWindowLimit : rateInfo.contextWindow,
         peakContextTokens: raw.peakContextTokens,
         estimatedCostUsd: Number(totalCostUsd.toFixed(4)),
         cacheSavedUsd: Number(totalSavedUsd.toFixed(4)),
-        dailyBuckets: Array.from(bucketMap.values()),
-        riskFindings: RiskDetector.analyzeSessionToolCalls(
-          raw.sessionId,
-          'codex',
-          projectName,
-          ownCalls,
-          loopThreshold
-        ),
+        dailyBuckets: finalizedBuckets,
+        usageTruncated: raw.truncated || undefined,
+        ...finalizedRisks,
       });
     }
 

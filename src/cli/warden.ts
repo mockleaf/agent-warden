@@ -29,7 +29,9 @@ function openBrowserCrossPlatform(url: string): void {
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const subcommand = args[0] || 'serve';
-  const explicitPort = process.env.WARDEN_PORT ? Number(process.env.WARDEN_PORT) : undefined;
+  const rawPort = process.env.WARDEN_PORT ? Number(process.env.WARDEN_PORT) : undefined;
+  const explicitPort =
+    rawPort !== undefined && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : undefined;
 
   if (subcommand === 'hook') {
     const code = await HookRunner.runFromStdin(explicitPort);

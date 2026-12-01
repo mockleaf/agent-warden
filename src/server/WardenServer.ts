@@ -125,6 +125,9 @@ export class WardenServer {
       this.recordedRuntime = false;
     }
     this.apiController.closeAllStreams();
+    if (!this.server.listening) {
+      return Promise.resolve();
+    }
     this.server.closeAllConnections();
     return new Promise((resolve) => {
       this.server.close(() => resolve());

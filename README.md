@@ -60,13 +60,13 @@ pnpm start         # local web dashboard in your browser
 
 ## Features
 
-- **Zero-config history scan** of `~/.codex` (including `archived_sessions`), `~/.claude`, and `~/.gemini/antigravity`: estimated API-equivalent spend, prompt-cache savings, per-project leaderboard, and a 14-day local-date burn chart. Forked Codex sessions and multi-chunk Claude streams are de-duplicated so shared history is counted once.
+- **Zero-config scan across 30+ AI coding tools (Orca-compatible)** — `Claude Code`, `OpenAI Codex`, `Antigravity / Gemini`, `Cursor`, `OpenCode` (SQLite), `GitHub Copilot`, `Cline / Kilo / Roo`, `CodeBuddy`, `Qoder`, `Qwen Code`, `ZCode`, `Kimi`, `Trae`, `Grok`, `Devin`, `Factory Droid`, `Kiro`, `Rovo`, `OMP`, `Pi`, `OpenClaw`, `Hermes`, `Goose`, `Continue`, `Aider`, and more — with per-vendor & per-tool toggle switches and time-window filtering (`Today / 7D / 14D / 30D / All Time`).
 - **Runaway loop breaker**: trips when the same tool is called with identical functional arguments N times in a row (default 3; ignores harmless polling tools and resets cleanly when manually approved).
 - **Secret & credential shield**: flags access to `.env*`, SSH keys, `auth.json`, `~/.aws/credentials`, `~/.kube/config`, `.npmrc`, `*.pem`, and redacts API keys, database URLs, and PEM blocks on-device before anything is rendered.
 - **Linear-time (`O(N)`) destructive command blocker**: catches `rm -rf` / `rm ./dist -rf`, `git reset --hard`, `git push --force` / `+main` (while allowing safe `--force-with-lease`), `DROP/TRUNCATE`, `chmod -R 777`, `mkfs`/`dd`, `xargs` / `find -exec`, and `bash -lc "..."` / `"$(...)"` subcommands — without scanning code bodies or commit messages.
 - **15-second hold-to-approve modal**: pauses the agent tool call with a live countdown (auto-blocks on timeout or `Ctrl+C` disconnect), or switch to fully automatic blocking.
 - **Shareable Retina report card**, with workspace names masked by default (`Workspace #1 · #2 · #3`).
-- Instant **English / 简体中文** toggle.
+- **System / Light / Dark theme & full-screen layout** inspired by Orca, plus instant **English / 简体中文** toggle.
 
 > [!NOTE]
 > Costs are **estimates**, not invoices. Built-in per-model rates are rough defaults. Override them anytime in `~/.agent-warden/pricing.json` (hot-reloaded on next rescan):

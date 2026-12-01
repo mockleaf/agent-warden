@@ -4,7 +4,7 @@ import path from 'node:path';
 import { SessionDailyBucket, SessionSummary } from '../../shared/types.js';
 import { FileScanHelper } from './FileScanHelper.js';
 import { PricingCalculator } from './PricingCalculator.js';
-import { RiskDetector, ToolCallSample } from './RiskDetector.js';
+import { SessionRiskTracker } from './SessionRiskTracker.js';
 
 /**
  * Antigravity / Gemini 本地会话日志解析器（读取 ~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl）
@@ -81,11 +81,6 @@ export class AntigravityLogParser {
    * 注意：实测 input_tokens 与 cache_read_tokens 是分开计数的（缓存读取量常大于输入量），二者相加才是完整输入。
    */
   public parseSessionFile(filePath: string, loopThreshold: number): SessionSummary | null {
-    const rows = FileScanHelper.readJsonLines(filePath);
-    if (rows.length === 0) {
-      return null;
-    }
-
     // 路径格式：.../brain/<convId>/.system_generated/logs/transcript.jsonl
     const parts = filePath.split(path.sep);
     const brainIdx = parts.lastIndexOf('brain');
@@ -105,9 +100,9 @@ export class AntigravityLogParser {
     let totalSavedUsd = 0;
 
     const bucketMap = new Map<string, SessionDailyBucket>();
-    const toolCalls: ToolCallSample[] = [];
+    const riskTracker = new SessionRiskTracker(sessionId, 'antigravity', loopThreshold);
 
-    for (const row of rows) {
+    const scanRes = FileScanHelper.forEachJsonLine(filePath, (row) => {
       const ts = typeof row.created_at === 'string' ? row.created_at : '';
       if (ts) {
         if (!startedAt) startedAt = ts;
@@ -140,26 +135,17 @@ export class AntigravityLogParser {
         peakContextTokens = Math.max(peakContextTokens, inp + cacheRead);
 
         // 按单步真实使用的模型与时间戳计费分天（支持同一对话中途切换模型）
-        const stepCost = PricingCalculator.calculateCost(model, inp, cacheRead, out);
+        const stepCost = PricingCalculator.calculateRawCost(model, inp, cacheRead, out);
         totalCostUsd += stepCost.estimatedCostUsd;
         totalSavedUsd += stepCost.cacheSavedUsd;
 
-        const dayKey = FileScanHelper.toLocalDateKey(ts);
-        if (dayKey && inp + cacheRead + out > 0) {
-          const existing = bucketMap.get(dayKey);
-          if (existing) {
-            existing.tokens += inp + cacheRead + out;
-            existing.costUsd = Number((existing.costUsd + stepCost.estimatedCostUsd).toFixed(4));
-            existing.savedUsd = Number((existing.savedUsd + stepCost.cacheSavedUsd).toFixed(4));
-          } else {
-            bucketMap.set(dayKey, {
-              date: dayKey,
-              tokens: inp + cacheRead + out,
-              costUsd: stepCost.estimatedCostUsd,
-              savedUsd: stepCost.cacheSavedUsd,
-            });
-          }
-        }
+        FileScanHelper.appendDailyBucket(
+          bucketMap,
+          ts || updatedAt || startedAt || new Date().toISOString(),
+          inp + cacheRead + out,
+          stepCost.estimatedCostUsd,
+          stepCost.cacheSavedUsd
+        );
 
         if (Array.isArray(row.tool_calls)) {
           for (const tc of row.tool_calls as Array<Record<string, unknown>>) {
@@ -199,10 +185,14 @@ export class AntigravityLogParser {
               }
             }
 
-            toolCalls.push(RiskDetector.toSample(toolName, JSON.stringify(argObj), ts || new Date().toISOString()));
+            riskTracker.consume(toolName, JSON.stringify(argObj), ts || new Date().toISOString());
           }
         }
       }
+    });
+
+    if (scanRes.rowCount === 0) {
+      return null;
     }
 
     let mtimeIso = new Date().toISOString();
@@ -219,13 +209,7 @@ export class AntigravityLogParser {
     const rateInfo = PricingCalculator.getRateForModel(model);
     const projectName = FileScanHelper.extractProjectName(projectPath);
     const title = FileScanHelper.cleanTitle(firstPrompt, `Antigravity · ${projectName}`);
-    const riskFindings = RiskDetector.analyzeSessionToolCalls(
-      sessionId,
-      'antigravity',
-      projectName,
-      toolCalls,
-      loopThreshold
-    );
+    const finalizedRisks = riskTracker.finalizeSummaryFields(projectName, sessionId);
 
     return {
       id: sessionId,
@@ -238,7 +222,7 @@ export class AntigravityLogParser {
       updatedAt: updatedAt || mtimeIso,
       isActive,
       turnCount: Math.max(1, turnCount),
-      toolCallCount: toolCalls.length,
+      toolCallCount: riskTracker.getCallCount(),
       inputTokens: totalInput,
       cachedInputTokens: cachedInput,
       outputTokens,
@@ -249,7 +233,8 @@ export class AntigravityLogParser {
       estimatedCostUsd: Number(totalCostUsd.toFixed(4)),
       cacheSavedUsd: Number(totalSavedUsd.toFixed(4)),
       dailyBuckets: Array.from(bucketMap.values()),
-      riskFindings,
+      usageTruncated: scanRes.truncated || undefined,
+      ...finalizedRisks,
     };
   }
 }

@@ -1,10 +1,17 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { SessionDailyBucket } from '../../shared/types.js';
 import { RiskDetector } from './RiskDetector.js';
 
 export interface JsonLinesReadResult {
   rows: Record<string, unknown>[];
+  truncated: boolean;
+}
+
+export interface StreamJsonLinesResult {
+  rowCount: number;
   truncated: boolean;
 }
 
@@ -16,6 +23,10 @@ export class FileScanHelper {
   private static readonly DIRECT_READ_LIMIT_BYTES = 16 * 1024 * 1024;
   private static readonly HEAD_SLICE_BYTES = 2 * 1024 * 1024;
   private static readonly TAIL_SLICE_BYTES = 14 * 1024 * 1024;
+  // 流式逐行聚合的最大扫描字节数（512MB）与单行最大安全长度（64M 字符，超出时严格丢弃至行尾并标记 truncated）
+  private static readonly STREAM_SCAN_LIMIT_BYTES = 512 * 1024 * 1024;
+  private static readonly STREAM_CHUNK_BYTES = 512 * 1024;
+  private static readonly MAX_SINGLE_LINE_CHARS = 64 * 1024 * 1024;
 
   /**
    * 递归查找指定目录下的全部指定后缀文件（遇到无权限或不存在目录自动跳过）
@@ -88,6 +99,119 @@ export class FileScanHelper {
    */
   public static readJsonLines(filePath: string, maxLines = 15_000): Record<string, unknown>[] {
     return FileScanHelper.readJsonLinesWithMeta(filePath, maxLines).rows;
+  }
+
+  /**
+   * 固定 512KB 缓冲块流式逐行扫描 JSONL 文件：
+   * 无 15,000 行截断上限，在恒定低内存下完整聚合数万至数十万行会话的每一笔 Token 用量
+   */
+  public static forEachJsonLine(
+    filePath: string,
+    onRow: (row: Record<string, unknown>) => void,
+    skipLine?: RegExp,
+    maxBytes = FileScanHelper.STREAM_SCAN_LIMIT_BYTES,
+    maxSingleLineChars = FileScanHelper.MAX_SINGLE_LINE_CHARS
+  ): StreamJsonLinesResult {
+    try {
+      const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+      if (!stat || !stat.isFile() || stat.size === 0) {
+        return { rowCount: 0, truncated: false };
+      }
+
+      const fd = fs.openSync(filePath, 'r');
+      const buf = Buffer.allocUnsafe(Math.min(FileScanHelper.STREAM_CHUNK_BYTES, stat.size));
+      const decoder = new StringDecoder('utf8');
+      const byteLimit = Math.min(stat.size, maxBytes);
+      let truncated = stat.size > maxBytes;
+      let discardingOversizedLine = false;
+      let offset = 0;
+      let carry = '';
+      let rowCount = 0;
+
+      const consumeLine = (rawLine: string): void => {
+        const trimmed = rawLine.trim();
+        if (!trimmed || (skipLine && skipLine.test(trimmed))) return;
+        try {
+          const obj = JSON.parse(trimmed);
+          if (obj && typeof obj === 'object') {
+            rowCount += 1;
+            onRow(obj as Record<string, unknown>);
+          }
+        } catch {
+          // 跳过未写完或损坏的单行日志
+        }
+      };
+
+      const drainCompleteLines = (): void => {
+        let nlIdx = carry.indexOf('\n');
+        while (nlIdx !== -1) {
+          const line = carry.slice(0, nlIdx);
+          carry = carry.slice(nlIdx + 1);
+          if (line.length > maxSingleLineChars) {
+            truncated = true;
+          } else {
+            consumeLine(line);
+          }
+          nlIdx = carry.indexOf('\n');
+        }
+        // 单行未遇换行但已超过单行字符硬上限时：不解析残缺半行，标记 truncated 并持续丢弃直至该行真正的 '\n' 边界
+        if (carry.length > maxSingleLineChars) {
+          truncated = true;
+          discardingOversizedLine = true;
+          carry = '';
+        }
+      };
+
+      try {
+        while (offset < byteLimit) {
+          const toRead = Math.min(buf.length, byteLimit - offset);
+          const bytesRead = fs.readSync(fd, buf, 0, toRead, offset);
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+          const chunkText = decoder.write(buf.subarray(0, bytesRead));
+
+          if (discardingOversizedLine) {
+            const nlIdx = chunkText.indexOf('\n');
+            if (nlIdx === -1) {
+              continue;
+            }
+            discardingOversizedLine = false;
+            carry = chunkText.slice(nlIdx + 1);
+          } else {
+            carry += chunkText;
+          }
+
+          drainCompleteLines();
+        }
+
+        const tailText = decoder.end();
+        if (discardingOversizedLine) {
+          const nlIdx = tailText.indexOf('\n');
+          if (nlIdx !== -1) {
+            discardingOversizedLine = false;
+            carry = tailText.slice(nlIdx + 1);
+            drainCompleteLines();
+          }
+        } else if (tailText) {
+          carry += tailText;
+          drainCompleteLines();
+        }
+
+        if (!discardingOversizedLine && carry.length > 0) {
+          if (stat.size <= maxBytes && carry.length <= maxSingleLineChars) {
+            consumeLine(carry);
+          } else {
+            truncated = true;
+          }
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      return { rowCount, truncated };
+    } catch {
+      return { rowCount: 0, truncated: false };
+    }
   }
 
   private static readOversizedFileSlices(
@@ -316,5 +440,110 @@ export class FileScanHelper {
     const month = String(d.getMonth() + 1).padStart(2, '0');
     const day = String(d.getDate()).padStart(2, '0');
     return `${d.getFullYear()}-${month}-${day}`;
+  }
+
+  /**
+   * 统一将秒级/毫秒级数字或日期字符串归一化为毫秒时间戳（无效值返回 0）
+   */
+  public static normalizeEpochMs(val: unknown): number {
+    if (typeof val === 'string' && val.trim()) {
+      const parsedDate = Date.parse(val);
+      if (!Number.isNaN(parsedDate) && parsedDate > 0) return parsedDate;
+      const num = Number(val);
+      if (Number.isFinite(num) && num > 0) {
+        return num < 10_000_000_000 ? num * 1000 : num;
+      }
+      return 0;
+    }
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      return val < 10_000_000_000 ? val * 1000 : val;
+    }
+    return 0;
+  }
+
+  /**
+   * 统一将任意时间字段转为 ISO 字符串（无效值返回空串）
+   */
+  public static normalizeIsoTimestamp(val: unknown): string {
+    const ms = FileScanHelper.normalizeEpochMs(val);
+    return ms > 0 ? new Date(ms).toISOString() : '';
+  }
+
+  /**
+   * 统一按本地自然日累加会话每日 Token、花费与缓存省钱明细桶
+   */
+  public static appendDailyBucket(
+    bucketMap: Map<string, SessionDailyBucket>,
+    dateOrIso: string | number | Date,
+    tokens: number,
+    costUsd: number,
+    savedUsd: number
+  ): void {
+    if (tokens <= 0) return;
+    const dayKey =
+      typeof dateOrIso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateOrIso)
+        ? dateOrIso
+        : FileScanHelper.toLocalDateKey(dateOrIso);
+    if (!dayKey) return;
+    const existing = bucketMap.get(dayKey);
+    if (existing) {
+      existing.tokens += tokens;
+      existing.costUsd = Number((existing.costUsd + costUsd).toFixed(8));
+      existing.savedUsd = Number((existing.savedUsd + savedUsd).toFixed(8));
+    } else {
+      bucketMap.set(dayKey, {
+        date: dayKey,
+        tokens,
+        costUsd: Number(costUsd.toFixed(8)),
+        savedUsd: Number(savedUsd.toFixed(8)),
+      });
+    }
+  }
+
+  /**
+   * 受体积上限保护地读取 JSON 文件（默认最大 16MB），避免超大嵌入图片 JSON 撑爆内存
+   */
+  public static readBoundedJsonFile<T = unknown>(
+    filePath: string,
+    maxBytes = FileScanHelper.DIRECT_READ_LIMIT_BYTES
+  ): T | null {
+    try {
+      const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+      if (!stat || !stat.isFile() || stat.size === 0 || stat.size > maxBytes) {
+        return null;
+      }
+      return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 受体积上限保护地读取文本文件（超出上限时仅截取头部 + 尾部片段）
+   */
+  public static readBoundedTextFile(
+    filePath: string,
+    maxBytes = FileScanHelper.DIRECT_READ_LIMIT_BYTES
+  ): string {
+    try {
+      const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+      if (!stat || !stat.isFile() || stat.size === 0) return '';
+      if (stat.size <= maxBytes) {
+        return fs.readFileSync(filePath, 'utf8');
+      }
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        const half = Math.floor(maxBytes / 2);
+        const head = Buffer.allocUnsafe(half);
+        const tail = Buffer.allocUnsafe(half);
+        const hr = fs.readSync(fd, head, 0, half, 0);
+        const tr = fs.readSync(fd, tail, 0, half, stat.size - half);
+        return `${head.subarray(0, hr).toString('utf8')}\n${tail.subarray(0, tr).toString('utf8')}`;
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return '';
+    }
   }
 }

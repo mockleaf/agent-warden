@@ -1,6 +1,6 @@
 {
   "name": "agent-warden",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local flight recorder, token cost estimator & runaway-action firewall for AI coding agents (Claude Code, Codex, Antigravity).",
   "license": "MIT",
   "author": "mock",

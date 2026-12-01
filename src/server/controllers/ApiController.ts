@@ -1,4 +1,5 @@
 import { IncomingMessage, ServerResponse } from 'node:http';
+import { isHookSupportedProvider } from '../../shared/agentCatalog.js';
 import { FirewallPolicy, HookEvaluateRequest } from '../../shared/types.js';
 import { FirewallService } from '../services/FirewallService.js';
 import { RuntimeSecurityHelper } from '../services/RuntimeSecurityHelper.js';
@@ -36,10 +37,12 @@ export class ApiController {
     }
 
     if (req.method === 'GET' && pathname === '/api/snapshot') {
-      const snapshot = this.scannerService.buildSnapshot(
+      const forceFresh = Boolean(req.url && /[?&]fresh=1\b/.test(req.url));
+      const snapshot = this.scannerService.getCoalescedSnapshot(
         this.firewallService.getPolicy(),
         this.firewallService.getInterceptEvents(),
-        this.firewallService.buildHookSnippets(this.projectRoot)
+        this.firewallService.buildHookSnippets(this.projectRoot),
+        forceFresh
       );
       this.sendJson(res, 200, snapshot);
       return;
@@ -62,20 +65,29 @@ export class ApiController {
     }
 
     if (req.method === 'POST' && pathname === '/api/guard/evaluate') {
-      const parsed = await RuntimeSecurityHelper.readBoundedJsonBody<HookEvaluateRequest>(req);
-      if (!parsed.ok) {
-        this.sendJson(res, parsed.statusCode || 400, { error: 'Invalid request body' });
-        return;
-      }
-      // 终端按 Ctrl+C 中断钩子调用导致连接提前关闭时，立即取消挂起等待并收起界面弹窗
+      // 在读取包体前即挂载断连监听，防止调用端在微任务间隙按 Ctrl+C 断开导致弹窗空挂
       const disconnectAbort = new AbortController();
-      res.once('close', () => {
+      const onDisconnect = () => {
         if (!res.writableEnded) {
           disconnectAbort.abort();
         }
-      });
+      };
+      req.once('aborted', onDisconnect);
+      res.once('close', onDisconnect);
+
+      // 钩子评估接口放宽至 32MB 包体上限，配合 HookRunner 摘要瘦身彻底杜绝大文件/长命令因 413 超限被漏放
+      const parsed = await RuntimeSecurityHelper.readBoundedJsonBody<HookEvaluateRequest>(req, 32 * 1024 * 1024);
+      if (!parsed.ok) {
+        if (!res.writableEnded && !res.destroyed) {
+          this.sendJson(res, parsed.statusCode || 400, { error: 'Invalid or oversized request body' });
+        }
+        return;
+      }
+      if (req.aborted || res.destroyed || res.socket?.destroyed) {
+        disconnectAbort.abort();
+      }
       const result = await this.firewallService.evaluateToolCall(parsed.data, 15_000, disconnectAbort.signal);
-      if (!disconnectAbort.signal.aborted && !res.writableEnded) {
+      if (!disconnectAbort.signal.aborted && !res.writableEnded && !res.destroyed) {
         this.sendJson(res, 200, result);
       }
       return;
@@ -111,10 +123,10 @@ export class ApiController {
         this.sendJson(res, parsed.statusCode || 400, { error: 'Invalid request body' });
         return;
       }
-      const target = parsed.data.target === 'claude' || parsed.data.target === 'codex' ? parsed.data.target : null;
+      const target = isHookSupportedProvider(parsed.data.target) ? parsed.data.target : null;
       const action = parsed.data.action === 'install' || parsed.data.action === 'uninstall' ? parsed.data.action : null;
       if (!target || !action) {
-        this.sendJson(res, 400, { error: 'target (claude|codex) and action (install|uninstall) are required' });
+        this.sendJson(res, 400, { error: 'valid hook target and action (install|uninstall) are required' });
         return;
       }
       const result = this.firewallService.manageClientHook(this.projectRoot, target, action);
@@ -167,12 +179,19 @@ export class ApiController {
     });
     res.write('data: {"type":"connected"}\n\n');
     this.sseClients.add(res);
-    req.on('close', () => this.sseClients.delete(res));
+    const cleanup = () => this.sseClients.delete(res);
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
   }
 
   private broadcastEvent(type: string): void {
     const payload = `data: ${JSON.stringify({ type, ts: Date.now() })}\n\n`;
     for (const client of this.sseClients) {
+      if (client.destroyed || client.writableEnded) {
+        this.sseClients.delete(client);
+        continue;
+      }
       client.write(payload);
     }
   }

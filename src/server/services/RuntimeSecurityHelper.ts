@@ -13,8 +13,8 @@ export interface SecurityCheckResult {
  * 本地守护安全与运行态工具类：提供防跨站请求伪造 (CSRF)、防 DNS 重绑定、请求体限流与运行端口共享能力
  */
 export class RuntimeSecurityHelper {
-  private static readonly ALLOWED_HOST_RE = /^(127\.0\.0\.1|localhost)(:\d+)?$/i;
-  private static readonly ALLOWED_ORIGIN_RE = /^(?:http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?|file:\/\/)$/i;
+  private static readonly ALLOWED_HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
+  private static readonly ALLOWED_ORIGIN_RE = /^(?:http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?|file:\/\/)$/i;
 
   /**
    * 校验本地 HTTP 请求的 Host、Origin、Sec-Fetch-Site 与 Content-Type，防止外部恶意网页跨站篡改防火墙配置
@@ -61,13 +61,18 @@ export class RuntimeSecurityHelper {
       let totalBytes = 0;
       let settled = false;
 
+      const finish = (result: { ok: boolean; statusCode?: number; data: T }) => {
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      };
+
       req.on('data', (chunk: Buffer) => {
         if (settled) return;
         totalBytes += chunk.length;
         if (totalBytes > maxBytes) {
-          settled = true;
-          req.destroy();
-          resolve({ ok: false, statusCode: 413, data: {} as T });
+          req.resume();
+          finish({ ok: false, statusCode: 413, data: {} as T });
           return;
         }
         chunks.push(chunk);
@@ -75,19 +80,26 @@ export class RuntimeSecurityHelper {
 
       req.on('end', () => {
         if (settled) return;
-        settled = true;
         try {
           const text = Buffer.concat(chunks).toString('utf8');
-          resolve({ ok: true, data: (text ? JSON.parse(text) : {}) as T });
+          finish({ ok: true, data: (text ? JSON.parse(text) : {}) as T });
         } catch {
-          resolve({ ok: false, statusCode: 400, data: {} as T });
+          finish({ ok: false, statusCode: 400, data: {} as T });
+        }
+      });
+
+      req.on('aborted', () => {
+        finish({ ok: false, statusCode: 400, data: {} as T });
+      });
+
+      req.on('close', () => {
+        if (!req.complete) {
+          finish({ ok: false, statusCode: 400, data: {} as T });
         }
       });
 
       req.on('error', () => {
-        if (settled) return;
-        settled = true;
-        resolve({ ok: false, statusCode: 400, data: {} as T });
+        finish({ ok: false, statusCode: 400, data: {} as T });
       });
     });
   }

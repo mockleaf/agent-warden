@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, dialog, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, dialog, nativeImage, nativeTheme, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -9,6 +9,8 @@ let trayTimer = null;
 let serverInstance = null;
 let firewallInstance = null;
 let activePort = 4789;
+let serverReady = false;
+let pendingShowWindow = false;
 let isQuitting = false;
 
 /**
@@ -55,7 +57,11 @@ async function bootEmbeddedServer() {
  * 显示并聚焦主窗口（若用户已按 Cmd+W 关掉主窗口仅留菜单栏图标，则立即重建窗口并前置）
  */
 function showMainWindow() {
-  if (!mainWindow) {
+  if (!app.isReady() || !serverReady) {
+    pendingShowWindow = true;
+    return;
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) {
     createMainWindow();
   } else {
     if (mainWindow.isMinimized()) mainWindow.restore();
@@ -64,7 +70,7 @@ function showMainWindow() {
   if (process.platform === 'darwin' && app.focus) {
     app.focus({ steal: true });
   }
-  if (mainWindow) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.focus();
   }
 }
@@ -79,13 +85,13 @@ function createMainWindow() {
   }
 
   mainWindow = new BrowserWindow({
-    width: 1280,
-    height: 840,
+    width: 1360,
+    height: 860,
     minWidth: 1024,
     minHeight: 680,
     title: 'Agent Warden',
     icon: fs.existsSync(appIconPath) ? appIconPath : undefined,
-    backgroundColor: '#090d16',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#0a0a0a' : '#fafafa',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     trafficLightPosition: { x: 18, y: 22 },
     webPreferences: {
@@ -93,6 +99,23 @@ function createMainWindow() {
       nodeIntegration: false,
       sandbox: true,
     },
+  });
+
+  // 同步 macOS 原生全屏状态给页面根节点，确保窗口化时避让红黄绿按钮、全屏时自动取消左侧留白铺满全屏
+  const syncFullscreenAttr = (isFull) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents
+      .executeJavaScript(
+        `document.documentElement.dataset.macFullscreen = ${isFull ? "'true'" : "'false'"};window.dispatchEvent(new Event('warden-fullscreen-change'));`
+      )
+      .catch(() => {});
+  };
+  mainWindow.on('enter-full-screen', () => syncFullscreenAttr(true));
+  mainWindow.on('leave-full-screen', () => syncFullscreenAttr(false));
+  mainWindow.webContents.on('did-finish-load', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      syncFullscreenAttr(mainWindow.isFullScreen());
+    }
   });
 
   const allowedOrigin = `http://127.0.0.1:${activePort}`;
@@ -256,14 +279,16 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(async () => {
     try {
       await bootEmbeddedServer();
+      serverReady = true;
       createMenuBarTray();
 
-      // 开机随系统静默自启时仅驻留顶部菜单栏/托盘，不打扰用户桌面；双击正常打开时直接展示主窗口
+      // 开机随系统静默自启时仅驻留顶部菜单栏/托盘，不打扰用户桌面；双击正常打开或启动期间有二次唤起请求时直接展示主窗口
       const openedHiddenOnMac =
         process.platform === 'darwin' && app.isPackaged && Boolean(app.getLoginItemSettings().wasOpenedAsHidden);
       const startedHidden = openedHiddenOnMac || process.argv.includes('--hidden');
-      if (!startedHidden) {
-        createMainWindow();
+      if (!startedHidden || pendingShowWindow) {
+        pendingShowWindow = false;
+        showMainWindow();
       }
     } catch (err) {
       dialog.showErrorBox(

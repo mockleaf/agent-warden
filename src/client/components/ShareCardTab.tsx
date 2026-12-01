@@ -7,6 +7,7 @@ import { formatLocalDate, formatTokens, formatUsd } from '../utils/formatters';
 interface ShareCardTabProps {
   snapshot: DashboardSnapshot;
   locale: Locale;
+  resolvedTheme: 'light' | 'dark';
 }
 
 function fitCanvasText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
@@ -21,9 +22,9 @@ function fitCanvasText(ctx: CanvasRenderingContext2D, text: string, maxWidth: nu
 }
 
 /**
- * 社交晒图战报生成器：双语纯净文案、超长目录自动省略防越界，支持一键复制或下载高清 PNG
+ * 社交晒图战报生成器：支持跟随 Orca 浅色/深色主题双外观渲染高清 Retina PNG
  */
-export const ShareCardTab: React.FC<ShareCardTabProps> = ({ snapshot, locale }) => {
+export const ShareCardTab: React.FC<ShareCardTabProps> = ({ snapshot, locale, resolvedTheme }) => {
   const t = I18N[locale].share;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [copied, setCopied] = useState(false);
@@ -35,6 +36,7 @@ export const ShareCardTab: React.FC<ShareCardTabProps> = ({ snapshot, locale }) 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const isLight = resolvedTheme === 'light';
     const w = 960;
     const h = 480;
     canvas.width = w * 2;
@@ -42,23 +44,29 @@ export const ShareCardTab: React.FC<ShareCardTabProps> = ({ snapshot, locale }) 
     ctx.scale(2, 2);
 
     const bgGrad = ctx.createLinearGradient(0, 0, w, h);
-    bgGrad.addColorStop(0, '#070b14');
-    bgGrad.addColorStop(0.55, '#0f1b2d');
-    bgGrad.addColorStop(1, '#091f1d');
+    if (isLight) {
+      bgGrad.addColorStop(0, '#ffffff');
+      bgGrad.addColorStop(0.65, '#f8fafc');
+      bgGrad.addColorStop(1, '#ecfdf5');
+    } else {
+      bgGrad.addColorStop(0, '#0a0a0a');
+      bgGrad.addColorStop(0.6, '#141414');
+      bgGrad.addColorStop(1, '#0b1915');
+    }
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, w, h);
 
     const glow = ctx.createRadialGradient(820, 90, 10, 820, 90, 320);
-    glow.addColorStop(0, 'rgba(16, 185, 129, 0.25)');
+    glow.addColorStop(0, isLight ? 'rgba(16, 185, 129, 0.14)' : 'rgba(16, 185, 129, 0.22)');
     glow.addColorStop(1, 'rgba(16, 185, 129, 0)');
     ctx.fillStyle = glow;
     ctx.fillRect(0, 0, w, h);
 
-    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.strokeStyle = isLight ? '#e5e5e5' : 'rgba(255,255,255,0.12)';
     ctx.lineWidth = 2;
     ctx.strokeRect(24, 24, w - 48, h - 48);
 
-    ctx.fillStyle = '#34d399';
+    ctx.fillStyle = isLight ? '#059669' : '#34d399';
     ctx.font = '600 15px -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.fillText(
       locale === 'zh'
@@ -68,7 +76,7 @@ export const ShareCardTab: React.FC<ShareCardTabProps> = ({ snapshot, locale }) 
       70
     );
 
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = isLight ? '#0a0a0a' : '#f0f0f0';
     ctx.font = 'bold 32px -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.fillText(
       locale === 'zh' ? '我的本地 AI 编程账单与安全守护战报' : 'My AI Coding Agent Telemetry & Shield Report',
@@ -83,13 +91,13 @@ export const ShareCardTab: React.FC<ShareCardTabProps> = ({ snapshot, locale }) 
 
     const cards = [
       {
-        label: locale === 'zh' ? '缓存与护栏累计省下' : 'CACHE & GUARDRAIL SAVED',
-        value: formatUsd(snapshot.totals.totalProtectedUsd),
+        label: locale === 'zh' ? '缓存命中省下金额' : 'SAVED VIA PROMPT CACHE',
+        value: formatUsd(snapshot.totals.cacheSavedUsd),
         sub:
           locale === 'zh'
             ? `累计处理 ${formatTokens(snapshot.totals.totalTokens)} Tokens`
             : `${formatTokens(snapshot.totals.totalTokens)} Total Tokens`,
-        color: '#34d399',
+        color: isLight ? '#059669' : '#34d399',
       },
       {
         label: locale === 'zh' ? '估算 API 等价消耗' : 'EST. API-EQUIVALENT SPEND',
@@ -98,39 +106,44 @@ export const ShareCardTab: React.FC<ShareCardTabProps> = ({ snapshot, locale }) 
           locale === 'zh'
             ? `已审计 ${snapshot.totals.sessionCount} 个本机会话`
             : `${snapshot.totals.sessionCount} Local Sessions`,
-        color: '#38bdf8',
+        color: isLight ? '#0284c7' : '#38bdf8',
       },
       {
-        label: locale === 'zh' ? '识别死循环与高危动作' : 'LOOPS & RISKS FLAGGED',
+        label: locale === 'zh' ? '护栏拦截与风险告警' : 'GUARDRAIL & RISKS CAUGHT',
         value: String(totalRisks),
         sub:
           locale === 'zh'
-            ? `死循环 ${snapshot.totals.loopCount} · 敏感凭证 ${snapshot.totals.secretAccessCount}`
-            : `Loops ${snapshot.totals.loopCount} · Secrets ${snapshot.totals.secretAccessCount}`,
-        color: '#fb7185',
+            ? `拦截 ${snapshot.totals.blockedEventsCount} · 高危 ${snapshot.totals.dangerousCommandCount} · 凭证 ${snapshot.totals.secretAccessCount} · 循环 ${snapshot.totals.loopCount}`
+            : `Blk ${snapshot.totals.blockedEventsCount} · Cmd ${snapshot.totals.dangerousCommandCount} · Sec ${snapshot.totals.secretAccessCount} · Loop ${snapshot.totals.loopCount}`,
+        color: isLight ? '#e11d48' : '#fb7185',
       },
     ];
 
     cards.forEach((c, idx) => {
       const x = 56 + idx * 288;
       const y = 154;
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
+      ctx.fillStyle = isLight ? '#f5f5f5' : '#171717';
       ctx.fillRect(x, y, 264, 175);
-      ctx.strokeStyle = 'rgba(255,255,255,0.09)';
+      ctx.strokeStyle = isLight ? '#e5e5e5' : 'rgba(255,255,255,0.09)';
       ctx.lineWidth = 1;
       ctx.strokeRect(x, y, 264, 175);
 
-      ctx.fillStyle = '#94a3b8';
+      ctx.fillStyle = isLight ? '#696969' : '#a1a1aa';
       ctx.font = '500 14px -apple-system, BlinkMacSystemFont, sans-serif';
       ctx.fillText(c.label, x + 22, y + 38);
 
       ctx.fillStyle = c.color;
-      ctx.font = 'bold 42px -apple-system, BlinkMacSystemFont, monospace';
+      let fontSize = 42;
+      ctx.font = `bold ${fontSize}px -apple-system, BlinkMacSystemFont, monospace`;
+      while (fontSize > 22 && ctx.measureText(c.value).width > 220) {
+        fontSize -= 2;
+        ctx.font = `bold ${fontSize}px -apple-system, BlinkMacSystemFont, monospace`;
+      }
       ctx.fillText(c.value, x + 22, y + 102);
 
-      ctx.fillStyle = '#cbd5e1';
-      ctx.font = '400 14px -apple-system, BlinkMacSystemFont, sans-serif';
-      ctx.fillText(c.sub, x + 22, y + 142);
+      ctx.fillStyle = isLight ? '#3f3f46' : '#d4d4d8';
+      ctx.font = '400 13px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.fillText(fitCanvasText(ctx, c.sub, 222), x + 22, y + 142);
     });
 
     const topNames = snapshot.topProjects
@@ -145,24 +158,23 @@ export const ShareCardTab: React.FC<ShareCardTabProps> = ({ snapshot, locale }) 
       })
       .join('   ·   ');
 
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = isLight ? '#52525b' : '#a1a1aa';
     ctx.font = '400 14px -apple-system, BlinkMacSystemFont, sans-serif';
     const rawWorkspaceLine = topNames
       ? `${locale === 'zh' ? '主力工作区' : 'Top Workspaces'}: ${topNames}`
       : '100% Local-First · Zero Cloud Telemetry';
     ctx.fillText(fitCanvasText(ctx, rawWorkspaceLine, w - 112), 56, 382);
 
-    ctx.fillStyle = '#64748b';
+    ctx.fillStyle = isLight ? '#71717a' : '#71717a';
     ctx.font = '500 13px -apple-system, BlinkMacSystemFont, monospace';
-    // 底部只放项目名称与定位，不写个人账号，避免每张分享图都带出作者账号信息
     ctx.fillText(
       locale === 'zh'
-        ? 'Agent Warden · 开源本地 AI 护栏（Codex / Claude Code / Gemini）· 金额为估算值'
-        : 'Agent Warden · Open-source local guardrail for Codex / Claude Code / Gemini · Costs are estimates',
+        ? 'Agent Warden · 开源本地 AI 护栏（支持 Claude / Codex / Cursor / OpenCode 等 30+ 工具）'
+        : 'Agent Warden · Open-source local guardrail for Claude / Codex / Cursor / OpenCode & 30+ agents',
       56,
       426
     );
-  }, [snapshot, locale, maskProjects]);
+  }, [snapshot, locale, maskProjects, resolvedTheme]);
 
   const handleDownload = () => {
     const canvas = canvasRef.current;
@@ -176,40 +188,43 @@ export const ShareCardTab: React.FC<ShareCardTabProps> = ({ snapshot, locale }) 
   const handleCopyImage = async () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.toBlob(async (blob) => {
-      if (!blob) return;
-      try {
-        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
-      } catch {
-        handleDownload();
-      }
-    }, 'image/png');
+    try {
+      const blobPromise = new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob((blob) => {
+          if (blob) resolve(blob);
+          else reject(new Error('Canvas blob failed'));
+        }, 'image/png');
+      });
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blobPromise })]);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      handleDownload();
+    }
   };
 
   return (
-    <div className="rounded-2xl border border-white/10 bg-[#0f1624] p-6">
+    <div className="orca-card rounded-2xl p-6 shadow-xs">
       <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-lg font-semibold text-white">{t.title}</h2>
-          <p className="mt-1 text-xs text-slate-400">{t.subtitle}</p>
+          <h2 className="text-lg font-semibold text-orca-primary">{t.title}</h2>
+          <p className="mt-1 text-xs text-orca-muted">{t.subtitle}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-4">
-          <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+          <label className="flex cursor-pointer items-center gap-2 text-xs text-orca-secondary">
             <input
               type="checkbox"
               checked={maskProjects}
               onChange={(e) => setMaskProjects(e.target.checked)}
-              className="h-4 w-4 accent-emerald-500"
+              className="h-4 w-4 accent-emerald-600"
             />
             {t.maskProjectsLabel}
           </label>
           <button
             type="button"
             onClick={() => void handleCopyImage()}
-            className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400"
+            className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500"
           >
             {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
             {copied ? t.copied : t.copyBtn}
@@ -217,7 +232,7 @@ export const ShareCardTab: React.FC<ShareCardTabProps> = ({ snapshot, locale }) 
           <button
             type="button"
             onClick={handleDownload}
-            className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-slate-900 px-4 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-800"
+            className="orca-subtle inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-medium text-orca-primary transition hover:opacity-85"
           >
             <Download className="h-4 w-4" />
             {t.downloadBtn}
@@ -225,8 +240,8 @@ export const ShareCardTab: React.FC<ShareCardTabProps> = ({ snapshot, locale }) 
         </div>
       </div>
 
-      <div className="flex justify-center overflow-x-auto rounded-xl border border-white/5 bg-slate-950/70 p-4">
-        <canvas ref={canvasRef} className="max-w-full rounded-lg shadow-2xl" style={{ width: 860 }} />
+      <div className="orca-subtle flex justify-center overflow-x-auto rounded-xl p-6">
+        <canvas ref={canvasRef} className="w-full max-w-[1040px] rounded-lg shadow-xl" />
       </div>
     </div>
   );

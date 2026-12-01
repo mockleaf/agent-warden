@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isAgentProvider, UNIVERSAL_MANUAL_HOOK_MATCHER } from '../../shared/agentCatalog.js';
 import {
+  AgentProvider,
   DashboardSnapshot,
   FirewallPolicy,
   HookEvaluateRequest,
@@ -24,13 +26,15 @@ interface PendingDecision {
  */
 export class FirewallService {
   private static readonly MAX_STREAK_SESSIONS = 500;
+  private static readonly STREAK_IDLE_TTL_MS = 15 * 60 * 1000;
+  private static readonly STREAK_RESET_TOOL_RE = /^(?:invoke_subagent|send_message|ask_question)$/i;
   private readonly configDir: string;
   private readonly policyFile: string;
   private readonly hookInstaller: HookInstallerService;
   private policy: FirewallPolicy;
   private readonly events: InterceptEvent[] = [];
   private readonly pendingMap = new Map<string, PendingDecision>();
-  private readonly sessionStreaks = new Map<string, { fingerprint: string; count: number }>();
+  private readonly sessionStreaks = new Map<string, { fingerprint: string; count: number; lastSeenMs: number }>();
   private readonly listeners = new Set<() => void>();
   // 判断当前是否有控制台在线可以人工审批；未注册时默认认为有人（单独使用业务类时保持弹窗审批行为）
   private approverProbe: () => boolean = () => true;
@@ -64,6 +68,15 @@ export class FirewallService {
     if (patch.interceptMode === 'ask' || patch.interceptMode === 'block') {
       next.interceptMode = patch.interceptMode;
     }
+    if (Array.isArray(patch.disabledProviders)) {
+      const seen = new Set<AgentProvider>();
+      for (const item of patch.disabledProviders) {
+        if (isAgentProvider(item)) {
+          seen.add(item);
+        }
+      }
+      next.disabledProviders = Array.from(seen);
+    }
     return next;
   }
 
@@ -94,7 +107,10 @@ export class FirewallService {
    * 获取当前防火墙策略
    */
   public getPolicy(): FirewallPolicy {
-    return { ...this.policy };
+    return {
+      ...this.policy,
+      disabledProviders: [...(this.policy.disabledProviders ?? [])],
+    };
   }
 
   /**
@@ -212,7 +228,7 @@ export class FirewallService {
 
     const claudeObj = {
       hooks: {
-        PreToolUse: [{ matcher: 'Bash|Read|Edit|MultiEdit|Write|NotebookEdit', hooks: [hookEntry] }],
+        PreToolUse: [{ matcher: UNIVERSAL_MANUAL_HOOK_MATCHER, hooks: [hookEntry] }],
       },
     };
 
@@ -234,7 +250,7 @@ export class FirewallService {
   /**
    * POSIX Shell 单引号安全包裹：杜绝路径包含 $ 或反引号时被当作变量/子命令展开
    */
-  private static quotePosixArg(arg: string): string {
+  public static quotePosixArg(arg: string): string {
     return `'${arg.replace(/'/g, `'\\''`)}'`;
   }
 
@@ -248,10 +264,12 @@ export class FirewallService {
     platform: NodeJS.Platform
   ): string {
     if (platform === 'win32') {
+      const safeExec = execBin.replace(/%/g, '%%');
+      const safeCli = cliScript.replace(/%/g, '%%');
       if (!isElectronRuntime) {
-        return `"${execBin}" "${cliScript}" hook`;
+        return `"${safeExec}" "${safeCli}" hook`;
       }
-      return `cmd /d /s /c "set "ELECTRON_RUN_AS_NODE=1" && "${execBin}" "${cliScript}" hook"`;
+      return `cmd /d /s /c "set "ELECTRON_RUN_AS_NODE=1" && "${safeExec}" "${safeCli}" hook"`;
     }
     const qExec = FirewallService.quotePosixArg(execBin);
     const qCli = FirewallService.quotePosixArg(cliScript);
@@ -289,8 +307,8 @@ export class FirewallService {
   public static normalizeHookRequest(raw: unknown): Required<HookEvaluateRequest> {
     const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
     const p = obj.provider;
-    const provider =
-      p === 'codex' || p === 'claude' || p === 'antigravity' || p === 'simulator' ? p : 'claude';
+    const provider: AgentProvider | 'simulator' =
+      p === 'simulator' ? 'simulator' : isAgentProvider(p) ? p : 'claude';
     const sessionId = typeof obj.sessionId === 'string' && obj.sessionId.trim() ? obj.sessionId : 'live-session';
     const toolName = typeof obj.toolName === 'string' && obj.toolName.trim() ? obj.toolName : 'Bash';
     let rawInput = '';
@@ -315,6 +333,9 @@ export class FirewallService {
     abortSignal?: AbortSignal
   ): Promise<HookEvaluateResult> {
     const { provider, sessionId, toolName, rawInput } = FirewallService.normalizeHookRequest(req);
+    if (provider !== 'simulator' && (this.policy.disabledProviders ?? []).includes(provider)) {
+      return { allowed: true, reason: 'provider_disabled' };
+    }
 
     let matchedRisk: {
       category: RiskCategory;
@@ -327,57 +348,58 @@ export class FirewallService {
 
     const fingerprint = RiskDetector.buildLoopFingerprint(toolName, rawInput);
     const cleanTarget = RiskDetector.describeTarget(toolName, rawInput);
+    const nowMs = Date.now();
+    const streakKey = `${provider}::${sessionId}`;
 
-    // 1. 检测连续死循环重复调用（指纹基于完整参数：编辑同一文件但内容不同不算重复）
+    // 交互问答或派发子代理工具表示流程已推进，重置当前会话的连续相同调用计数
+    if (FirewallService.STREAK_RESET_TOOL_RE.test(toolName)) {
+      this.sessionStreaks.delete(streakKey);
+    }
+
+    // 1. 优先独立检测高危破坏命令与敏感密钥读取（确保第 N 次重试高危命令时仍展示高危告警，不被死循环提示降级遮蔽）
+    if (this.policy.blockDangerousCommands || this.policy.blockSecretExfiltration) {
+      const single = RiskDetector.evaluateSingleToolCall(toolName, rawInput, {
+        checkDangerousCommands: this.policy.blockDangerousCommands,
+        checkSecretAccess: this.policy.blockSecretExfiltration,
+      });
+      if (single) {
+        matchedRisk = {
+          category: single.category,
+          severity: single.severity,
+          reason: single.summary,
+          reasonEn: single.summaryEn,
+          displayTarget: single.redactedTarget,
+          savedUsd: single.estimatedSavedUsd,
+        };
+      }
+    }
+
+    // 2. 更新并检测连续死循环重复调用（超过 15 分钟空闲自动清零计数，防止早中晚正常执行 git status 误熔断）
     if (this.policy.enableLoopBreaker && fingerprint) {
-      const prev = this.sessionStreaks.get(sessionId);
+      const prev = this.sessionStreaks.get(streakKey);
+      const isFreshStreak = Boolean(prev && nowMs - prev.lastSeenMs <= FirewallService.STREAK_IDLE_TTL_MS);
 
-      if (prev && prev.fingerprint === fingerprint) {
+      if (prev && isFreshStreak && prev.fingerprint === fingerprint) {
         prev.count += 1;
-        if (prev.count >= this.policy.loopThreshold) {
+        prev.lastSeenMs = nowMs;
+        if (!matchedRisk && prev.count >= this.policy.loopThreshold) {
           matchedRisk = {
             category: 'loop_retry',
             severity: 'high',
             reason: `死循环熔断：工具 ${toolName} 连续第 ${prev.count} 次提交完全相同的参数`,
             reasonEn: `Loop circuit breaker: Tool ${toolName} submitted identical arguments ${prev.count}x in a row`,
             displayTarget: cleanTarget,
-            savedUsd: 4.5,
+            savedUsd: 0,
           };
         }
       } else {
-        if (this.sessionStreaks.size >= FirewallService.MAX_STREAK_SESSIONS) {
+        if (!this.sessionStreaks.has(streakKey) && this.sessionStreaks.size >= FirewallService.MAX_STREAK_SESSIONS) {
           const oldestKey = this.sessionStreaks.keys().next().value;
           if (oldestKey !== undefined) {
             this.sessionStreaks.delete(oldestKey);
           }
         }
-        this.sessionStreaks.set(sessionId, { fingerprint, count: 1 });
-      }
-    }
-
-    // 2. 检测高危破坏命令与敏感密钥读取
-    if (!matchedRisk) {
-      const single = RiskDetector.evaluateSingleToolCall(toolName, rawInput);
-      if (single) {
-        if (single.category === 'dangerous_command' && this.policy.blockDangerousCommands) {
-          matchedRisk = {
-            category: single.category,
-            severity: single.severity,
-            reason: single.summary,
-            reasonEn: single.summaryEn,
-            displayTarget: single.redactedTarget,
-            savedUsd: single.estimatedSavedUsd,
-          };
-        } else if (single.category === 'secret_access' && this.policy.blockSecretExfiltration) {
-          matchedRisk = {
-            category: single.category,
-            severity: single.severity,
-            reason: single.summary,
-            reasonEn: single.summaryEn,
-            displayTarget: single.redactedTarget,
-            savedUsd: single.estimatedSavedUsd,
-          };
-        }
+        this.sessionStreaks.set(streakKey, { fingerprint, count: 1, lastSeenMs: nowMs });
       }
     }
 
@@ -406,9 +428,23 @@ export class FirewallService {
 
     this.events.unshift(event);
     if (this.events.length > 100) {
-      this.events.pop();
+      // 优先淘汰已结案的历史事件，保护仍在等待人工点击的 pending 审批项不被挤出列表导致 404
+      let evictIdx = -1;
+      for (let idx = this.events.length - 1; idx >= 0; idx--) {
+        if (this.events[idx].status !== 'pending') {
+          evictIdx = idx;
+          break;
+        }
+      }
+      if (evictIdx >= 0) {
+        this.events.splice(evictIdx, 1);
+      } else {
+        this.events.pop();
+      }
     }
     this.notify();
+
+    const blockFeedback = `[Agent Warden Blocked] ${event.reason} (${event.reasonEn})`;
 
     // 直接拦截模式、无人值守或调用方连接已提前断开：立即拒绝
     if (autoBlock || abortSignal?.aborted) {
@@ -416,7 +452,7 @@ export class FirewallService {
       this.notify();
       return {
         allowed: false,
-        reason: `[Agent Warden Blocked] ${event.reason}`,
+        reason: blockFeedback,
         event,
       };
     }
@@ -452,7 +488,7 @@ export class FirewallService {
 
     return {
       allowed,
-      reason: allowed ? 'Approved by user in Agent Warden' : `[Agent Warden Blocked] ${event.reason}`,
+      reason: allowed ? 'Approved by user in Agent Warden' : blockFeedback,
       event,
     };
   }
@@ -476,7 +512,7 @@ export class FirewallService {
     target.status = action === 'approve' ? 'approved' : 'blocked';
     // 用户明确放行死循环重试后，重置该会话的连续重复计数，满下一轮阈值才重新提示
     if (action === 'approve' && target.category === 'loop_retry') {
-      this.sessionStreaks.delete(target.sessionId);
+      this.sessionStreaks.delete(`${target.provider}::${target.sessionId}`);
     }
     const pending = this.pendingMap.get(eventId);
     if (pending) {
@@ -514,7 +550,7 @@ export class FirewallService {
     if (scenario === 'secret') {
       return this.evaluateToolCall({
         provider: 'simulator',
-        sessionId: 'sim-secret-check',
+        sessionId: `sim-secret-${Date.now()}`,
         toolName: 'Read',
         rawInput: 'cat /workspace/production/.env && echo OPENAI_API_KEY=sk-proj-9876543210abcdef123456',
       });
@@ -522,7 +558,7 @@ export class FirewallService {
 
     return this.evaluateToolCall({
       provider: 'simulator',
-      sessionId: 'sim-danger-cmd',
+      sessionId: `sim-danger-${Date.now()}`,
       toolName: 'Bash',
       rawInput: 'rm -rf ./dist ./storage/backups && git push origin main --force',
     });
@@ -536,6 +572,7 @@ export class FirewallService {
       blockDangerousCommands: true,
       sessionBudgetUsd: 15,
       interceptMode: 'ask',
+      disabledProviders: [],
     };
 
     try {

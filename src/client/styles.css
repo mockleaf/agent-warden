@@ -1,5 +1,92 @@
 @import "tailwindcss";
 
+/* 类名驱动深色变体，支持跟随系统、强制浅色与强制深色三种模式即时切换 */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* 对齐 Orca 浅色工作台高对比度语义色板 */
+:root {
+  color-scheme: light;
+  --orca-bg: #fafafa;
+  --orca-header: rgba(255, 255, 255, 0.88);
+  --orca-card: #ffffff;
+  --orca-subtle: #f4f4f5;
+  --orca-code: #f4f4f5;
+  --orca-fg: #0a0a0a;
+  --orca-fg-secondary: #3f3f46;
+  --orca-fg-muted: #696969;
+  --orca-border: #e5e5e5;
+  --orca-border-strong: #d4d4d8;
+}
+
+/* 对齐 Orca 深色碳黑工作台语义色板 */
+.dark {
+  color-scheme: dark;
+  --orca-bg: #0a0a0a;
+  --orca-header: rgba(10, 10, 10, 0.86);
+  --orca-card: #171717;
+  --orca-subtle: #242424;
+  --orca-code: #111111;
+  --orca-fg: #f0f0f0;
+  --orca-fg-secondary: #d4d4d8;
+  --orca-fg-muted: #a1a1aa;
+  --orca-border: rgba(255, 255, 255, 0.08);
+  --orca-border-strong: rgba(255, 255, 255, 0.16);
+}
+
+/* 切换主题瞬间屏蔽过渡动画，避免卡片与文字不同步闪烁 */
+.theme-transition-disabled *,
+.theme-transition-disabled *::before,
+.theme-transition-disabled *::after {
+  transition: none !important;
+}
+
+.orca-canvas {
+  background-color: var(--orca-bg);
+  color: var(--orca-fg);
+}
+
+.orca-header {
+  background-color: var(--orca-header);
+  border-color: var(--orca-border);
+}
+
+.orca-card {
+  background-color: var(--orca-card);
+  border: 1px solid var(--orca-border);
+}
+
+.orca-subtle {
+  background-color: var(--orca-subtle);
+  border: 1px solid var(--orca-border);
+}
+
+.orca-code {
+  background-color: var(--orca-code);
+  border: 1px solid var(--orca-border);
+}
+
+.orca-input {
+  background-color: var(--orca-card);
+  border: 1px solid var(--orca-border-strong);
+  color: var(--orca-fg);
+}
+
+.text-orca-primary {
+  color: var(--orca-fg);
+}
+
+.text-orca-secondary {
+  color: var(--orca-fg-secondary);
+}
+
+.text-orca-muted {
+  color: var(--orca-fg-muted);
+}
+
+.border-orca {
+  border-color: var(--orca-border);
+}
+
 /* 桌面端顶部标题栏拖拽区支持，按钮区域恢复可点击 */
 .app-drag-region {
   -webkit-app-region: drag;
