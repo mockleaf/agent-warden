@@ -397,7 +397,7 @@ export const REGISTERED_PATCH_TOOLS: readonly string[] = ['apply_patch', 'applyp
 /**
  * 统一维护的代码沙盒执行工具名注册表
  */
-export const REGISTERED_CODE_MODE_TOOLS: readonly string[] = ['exec', 'js', 'node_repl', 'mcp__node_repl__js'];
+export const REGISTERED_CODE_MODE_TOOLS: readonly string[] = ['exec', 'js', 'js_repl', 'node_repl', 'mcp__node_repl__js'];
 
 /**
  * 手动复制粘贴配置片段使用的跨客户端全集 matcher（同时覆盖 Claude / Droid / Qwen / CodeBuddy / Qoder / Cursor）

@@ -6,7 +6,7 @@ import {
   REGISTERED_SHELL_TOOLS,
   REGISTERED_STDIN_TOOLS,
 } from '../shared/agentCatalog.js';
-import { AgentProvider, HookEvaluateResult } from '../shared/types.js';
+import { AgentProvider, HookEvaluateRequest, HookEvaluateResult } from '../shared/types.js';
 
 /**
  * PreToolUse 命令行拦截执行器：读取各 AI 工具标准输入 JSON 并向本地守护进程请求审批
@@ -14,9 +14,11 @@ import { AgentProvider, HookEvaluateResult } from '../shared/types.js';
 export class HookRunner {
   // 单次钩子请求最长等待 25 秒（留足人工审批弹窗 15 秒及本地扫描余量），杜绝端口假死拖垮用户终端
   private static readonly REQUEST_TIMEOUT_MS = 25_000;
-  // 纯文件写入/替换正文裁剪阈值（路径、命令、代码与补丁头完整保留，超大正文转为确定性摘要以防请求体膨胀触发 413 漏拦）
-  private static readonly COMPACT_FIELD_THRESHOLD = 256_000;
-  private static readonly MAX_INSPECTABLE_CODE_OR_CMD_LEN = 16_000_000;
+  // 纯文件写入/替换正文裁剪阈值（按 UTF-8 字节数衡量，杜绝多字节中文或转义膨胀触发 413 漏拦）
+  private static readonly COMPACT_FIELD_UTF8_BYTES = 256_000;
+  private static readonly MAX_INSPECTABLE_UTF8_BYTES = 16_000_000;
+  // 最终编码后的 HTTP JSON 请求体硬上限（24 MiB，严格低于服务端 32 MiB 限制）
+  private static readonly MAX_REQUEST_BODY_UTF8_BYTES = 24 * 1024 * 1024;
   private static readonly PATCH_TOOL_RE = new RegExp(`^(?:${REGISTERED_PATCH_TOOLS.join('|')})$`, 'i');
   private static readonly CODE_MODE_TOOL_RE = new RegExp(`^(?:${REGISTERED_CODE_MODE_TOOLS.join('|')})$`, 'i');
   private static readonly SHELL_OR_STDIN_TOOL_RE = new RegExp(
@@ -65,10 +67,25 @@ export class HookRunner {
     return `${headerLines}\n@@ __warden_patch_sha1:${digest}:${val.length} @@`;
   }
 
+  private static sliceOversizedWithSentinel(val: string, edgeChars = 500_000): string {
+    const digest = crypto.createHash('sha1').update(val).digest('hex');
+    let headEnd = Math.min(edgeChars, val.length);
+    if (headEnd > 0) {
+      const c = val.charCodeAt(headEnd - 1);
+      if (c >= 0xd800 && c <= 0xdbff) headEnd -= 1;
+    }
+    let tailStart = Math.max(headEnd, val.length - edgeChars);
+    if (tailStart < val.length) {
+      const c = val.charCodeAt(tailStart);
+      if (c >= 0xdc00 && c <= 0xdfff) tailStart += 1;
+    }
+    return `${val.slice(0, headEnd)}\n__warden_oversized_unverified_payload__(${JSON.stringify(digest)})\n${val.slice(tailStart)}`;
+  }
+
   /**
-   * 按工具类别对超大参数做保真瘦身：
+   * 按工具类别与 UTF-8 字节长度对超大参数做保真瘦身：
    * - 补丁工具（apply_patch / ApplyPatch）：无论走纯字符串还是 patch/diff/input/content，全量保留所有文件头行；
-   * - 命令与代码沙盒工具：16MB 以内完整保留，超 16MB 注入后端强制拦截哨兵 __warden_oversized_unverified_payload__；
+   * - 命令与代码沙盒工具：16 MiB UTF-8 字节以内完整保留，超限注入后端强制拦截哨兵 __warden_oversized_unverified_payload__；
    * - 纯文件写入/编辑工具：100% 保留所有路径字段，仅把 >256KB 的文件正文替换为确定性 SHA-1 摘要。
    */
   public static compactLargeCandidate(candidate: unknown, toolName = 'Bash'): string {
@@ -77,20 +94,20 @@ export class HookRunner {
       HookRunner.CODE_MODE_TOOL_RE.test(toolName) || HookRunner.SHELL_OR_STDIN_TOOL_RE.test(toolName);
 
     if (typeof candidate === 'string') {
-      if (isPatchTool && candidate.length > HookRunner.COMPACT_FIELD_THRESHOLD) {
+      const byteLen = Buffer.byteLength(candidate, 'utf8');
+      if (isPatchTool && byteLen > HookRunner.COMPACT_FIELD_UTF8_BYTES) {
         return HookRunner.compactPatchText(candidate);
       }
-      if (candidate.length <= HookRunner.MAX_INSPECTABLE_CODE_OR_CMD_LEN) {
+      if (byteLen <= HookRunner.MAX_INSPECTABLE_UTF8_BYTES) {
         return candidate;
       }
-      const digest = crypto.createHash('sha1').update(candidate).digest('hex');
-      return `${candidate.slice(0, 1_000_000)}\n__warden_oversized_unverified_payload__(${JSON.stringify(digest)})\n${candidate.slice(-1_000_000)}`;
+      return HookRunner.sliceOversizedWithSentinel(candidate, 500_000);
     }
     if (!candidate || typeof candidate !== 'object') {
       return JSON.stringify(candidate ?? '');
     }
     const rawJson = JSON.stringify(candidate);
-    if (rawJson.length <= HookRunner.COMPACT_FIELD_THRESHOLD) {
+    if (Buffer.byteLength(rawJson, 'utf8') <= HookRunner.COMPACT_FIELD_UTF8_BYTES) {
       return rawJson;
     }
     return JSON.stringify(HookRunner.compactObjectNode(candidate, isPatchTool, isCodeOrShellTool));
@@ -103,7 +120,7 @@ export class HookRunner {
     if (node && typeof node === 'object') {
       const out: Record<string, unknown> = {};
       for (const [key, val] of Object.entries(node as Record<string, unknown>)) {
-        if (typeof val === 'string' && val.length > HookRunner.COMPACT_FIELD_THRESHOLD) {
+        if (typeof val === 'string' && Buffer.byteLength(val, 'utf8') > HookRunner.COMPACT_FIELD_UTF8_BYTES) {
           if (isPatchTool && (key === 'patch' || key === 'diff' || key === 'input' || key === 'content')) {
             out[key] = HookRunner.compactPatchText(val);
           } else if (key === 'patch' || key === 'diff') {
@@ -111,9 +128,8 @@ export class HookRunner {
           } else if (!isPatchTool && !isCodeOrShellTool && HookRunner.LARGE_TEXT_BLOB_KEYS.has(key)) {
             const digest = crypto.createHash('sha1').update(val).digest('hex');
             out[key] = `__warden_blob_sha1:${digest}:${val.length}__`;
-          } else if (val.length > HookRunner.MAX_INSPECTABLE_CODE_OR_CMD_LEN) {
-            const digest = crypto.createHash('sha1').update(val).digest('hex');
-            out[key] = `${val.slice(0, 1_000_000)}\n__warden_oversized_unverified_payload__(${JSON.stringify(digest)})\n${val.slice(-1_000_000)}`;
+          } else if (Buffer.byteLength(val, 'utf8') > HookRunner.MAX_INSPECTABLE_UTF8_BYTES) {
+            out[key] = HookRunner.sliceOversizedWithSentinel(val, 500_000);
           } else {
             out[key] = val;
           }
@@ -124,6 +140,20 @@ export class HookRunner {
       return out;
     }
     return node;
+  }
+
+  /**
+   * 构造严格受限于服务端 UTF-8 字节上限以内的完整 JSON 请求体，若编码后整体超限则自动转为未完整核验哨兵载荷
+   */
+  public static buildBoundedEvaluateBody(payload: HookEvaluateRequest): string {
+    const body = JSON.stringify(payload);
+    if (Buffer.byteLength(body, 'utf8') <= HookRunner.MAX_REQUEST_BODY_UTF8_BYTES) {
+      return body;
+    }
+    return JSON.stringify({
+      ...payload,
+      rawInput: HookRunner.sliceOversizedWithSentinel(payload.rawInput, 250_000),
+    });
   }
 
   /**
@@ -167,18 +197,23 @@ export class HookRunner {
     const targetPort = validExplicitPort ?? RuntimeSecurityHelper.readRuntimePort(4789);
 
     try {
+      const requestBody = HookRunner.buildBoundedEvaluateBody({
+        provider: HookRunner.detectProvider(parsed),
+        sessionId,
+        toolName,
+        rawInput,
+      });
       const response = await fetch(`http://127.0.0.1:${targetPort}/api/guard/evaluate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: AbortSignal.timeout(HookRunner.REQUEST_TIMEOUT_MS),
-        body: JSON.stringify({
-          provider: HookRunner.detectProvider(parsed),
-          sessionId,
-          toolName,
-          rawInput,
-        }),
+        body: requestBody,
       });
 
+      if (response.status === 413) {
+        process.stderr.write('Agent Warden blocked oversized unverified tool payload (HTTP 413).\n');
+        return 2;
+      }
       if (!response.ok) {
         return 0;
       }

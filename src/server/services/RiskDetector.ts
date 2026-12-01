@@ -156,6 +156,10 @@ export class RiskDetector {
     'perl',
   ]);
 
+  // 内联脚本（python -c / node -e 等）实际操作数据库或调用 SQL 客户端的特征，避免把 print("DROP TABLE ...") 纯打印文本误判为执行删表
+  private static readonly INLINE_SCRIPT_DB_EXEC_RE =
+    /\b(?:sqlite3?|psycopg2?|asyncpg|pg|postgres|pymysql|mysql2?|mysqldb|mariadb|duckdb|pyodbc|oracledb|cx_oracle|mssql|pymssql|clickhouse[_-]?connect|clickhouse[_-]?driver|snowflake|sqlalchemy|sqlmodel|peewee|tortoise|prisma|knex|sequelize|typeorm|drizzle|kysely|better[_-]sqlite3|activerecord|sequel|pdo|mysqli|dbi)\b|(?:\.\s*(?:execute|executemany|executescript|exec_driver_sql|raw|query|queryRaw|queryRawUnsafe|executeRaw|executeRawUnsafe|unsafe)\s*\(|\$\s*(?:executeRaw|executeRawUnsafe|queryRaw|queryRawUnsafe)\b|\b(?:conn|connection|cursor|cur|db|pool|client|session|engine|knex|prisma|pdo)\s*\.\s*(?:exec|run|all|get|prepare)\s*\()|\b(?:subprocess|os\.system|os\.popen|child_process|execSync|spawnSync|execFileSync)\b[\s\S]{0,240}\b(?:psql|mysql|mariadb|sqlite3|sqlcmd|duckdb|cockroach|turso|clickhouse-client|snowsql|bq)\b/i;
+
   // 结构化 JSON 敏感字段名匹配（覆盖常见下划线、连字符与驼峰命名，含 SECRET_KEY / secretKey、signing_key、AWS access_key 与通用 token）
   private static readonly SENSITIVE_FIELD_NAME_RE =
     /(?:^|[_-])(?:api[_-]?key|access[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|auth[_-]?key|encryption[_-]?key|master[_-]?key|client[_-]?secret|webhook[_-]?secret|jwt[_-]?secret|app[_-]?secret|secret|password|passwd|pwd|token|(?:api|access|auth|refresh|bearer|id|session|github|npm|gitlab|slack|csrf|bot|service|client|secret)[_-]?token)$|^(?:[a-z0-9]*(?:ApiKey|AccessKey|SecretAccessKey|SecretKey|PrivateKey|SigningKey|AuthKey|EncryptionKey|MasterKey|ClientSecret|WebhookSecret|JwtSecret|AppSecret|AccessToken|AuthToken|RefreshToken|BearerToken|SessionToken|GithubToken|NpmToken|CsrfToken|Password|Passwd)|apiKey|accessKey|secretAccessKey|secretKey|privateKey|signingKey|authKey|encryptionKey|masterKey|clientSecret|webhookSecret|jwtSecret|appSecret|accessToken|authToken|refreshToken|bearerToken|sessionToken|githubToken|npmToken|csrfToken|userPassword|dbPassword)$/i;
@@ -282,15 +286,25 @@ export class RiskDetector {
       return { commands: [], paths: [] };
     }
 
+    const hasOversizedSentinel = trimmed.includes('__warden_oversized_unverified_payload__');
+    const withOversizedGuard = (base: InspectableTargets): InspectableTargets =>
+      hasOversizedSentinel
+        ? {
+            ...base,
+            hasUnresolvedDynamicExec: true,
+            hasUnresolvedDynamicFileAccess: true,
+          }
+        : base;
+
     // 交互式终端输入（如 Codex write_stdin.chars / manage_task send_input）：空输入为正常轮询，非空输入按终端命令安检
     if (RiskDetector.STDIN_TOOL_RE.test(toolName) || /^manage_task$/i.test(toolName)) {
       const stdinCmd = RiskDetector.extractInteractiveStdinCommand(toolName, trimmed);
-      return stdinCmd ? { commands: [stdinCmd], paths: [] } : { commands: [], paths: [] };
+      return withOversizedGuard(stdinCmd ? { commands: [stdinCmd], paths: [] } : { commands: [], paths: [] });
     }
 
     // 代码沙盒模式：追踪变量绑定、ES6 简写属性 ({ cmd })、String.raw、模板拼接与未解析动态调用
     if (RiskDetector.CODE_MODE_TOOL_RE.test(toolName)) {
-      return CodeModeInspector.inspect(trimmed);
+      return withOversizedGuard(CodeModeInspector.inspect(trimmed));
     }
 
     if (RiskDetector.PATCH_TOOL_RE.test(toolName)) {
@@ -298,18 +312,18 @@ export class RiskDetector {
         try {
           const obj = JSON.parse(trimmed) as Record<string, unknown>;
           const patchTexts = RiskDetector.pickStrings(obj, ['patch', 'input', 'diff', 'content'], false);
-          return {
+          return withOversizedGuard({
             commands: [],
             paths: [
               ...RiskDetector.pickFilePaths(obj),
               ...patchTexts.flatMap((t) => CodeModeInspector.extractPatchHeaders(t)),
             ],
-          };
+          });
         } catch {
           // 按纯补丁文本继续解析
         }
       }
-      return { commands: [], paths: CodeModeInspector.extractPatchHeaders(trimmed) };
+      return withOversizedGuard({ commands: [], paths: CodeModeInspector.extractPatchHeaders(trimmed) });
     }
 
     const isShell = RiskDetector.SHELL_TOOL_RE.test(toolName);
@@ -319,22 +333,25 @@ export class RiskDetector {
       try {
         const obj = JSON.parse(trimmed) as Record<string, unknown>;
         if (isShell) {
-          return { commands: RiskDetector.pickStrings(obj, RiskDetector.CMD_KEYS, true).slice(0, 1), paths: [] };
+          return withOversizedGuard({
+            commands: RiskDetector.pickStrings(obj, RiskDetector.CMD_KEYS, true).slice(0, 1),
+            paths: [],
+          });
         }
         // 文件工具和其他工具：提取顶层及批量编辑数组（如 MultiEdit edits[]）中的路径字段，不扫描代码正文
-        return { commands: [], paths: RiskDetector.pickFilePaths(obj) };
+        return withOversizedGuard({ commands: [], paths: RiskDetector.pickFilePaths(obj) });
       } catch {
         // 非标准 JSON 时按纯文本处理
       }
     }
 
     if (isShell) {
-      return { commands: [trimmed], paths: [] };
+      return withOversizedGuard({ commands: [trimmed], paths: [] });
     }
     if (isFileTool) {
-      return { commands: [], paths: [trimmed] };
+      return withOversizedGuard({ commands: [], paths: [trimmed] });
     }
-    return { commands: [], paths: [] };
+    return withOversizedGuard({ commands: [], paths: [] });
   }
 
   /**
@@ -1154,6 +1171,7 @@ export class RiskDetector {
   private static hasExecutableDestructiveSql(pipelines: string[][][]): boolean {
     for (const pipeline of pipelines) {
       let upstreamHasSqlKeyword = false;
+      let upstreamHasDbExec = false;
 
       for (const rawTokens of pipeline) {
         const tokens = RiskDetector.stripCommandWrappers(rawTokens);
@@ -1161,6 +1179,7 @@ export class RiskDetector {
 
         const joined = tokens.join(' ');
         const stageHasKeyword = RiskDetector.DESTRUCTIVE_SQL_RE.test(joined);
+        const stageHasDbExec = RiskDetector.INLINE_SCRIPT_DB_EXEC_RE.test(joined);
         const exe = tokens[0].replace(/^.*[\\/]/, '').toLowerCase();
 
         if ((exe === 'drop' || exe === 'truncate') && stageHasKeyword) {
@@ -1175,7 +1194,11 @@ export class RiskDetector {
           const hasInlineOrHereString = tokens.some(
             (tok) => tok === '-c' || tok === '-e' || tok === '--eval' || tok === '<<<' || tok.startsWith('<<<')
           );
-          if (!isScriptInfoOnly && ((stageHasKeyword && hasInlineOrHereString) || upstreamHasSqlKeyword)) {
+          if (
+            !isScriptInfoOnly &&
+            ((stageHasKeyword && hasInlineOrHereString && stageHasDbExec) ||
+              (upstreamHasSqlKeyword && (stageHasDbExec || upstreamHasDbExec)))
+          ) {
             return true;
           }
         }
@@ -1215,6 +1238,9 @@ export class RiskDetector {
 
         if (stageHasKeyword) {
           upstreamHasSqlKeyword = true;
+        }
+        if (stageHasDbExec) {
+          upstreamHasDbExec = true;
         }
       }
     }

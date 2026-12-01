@@ -4213,3 +4213,185 @@ test('深度复核九：TS as/satisfies/<Type>/非空断言!剥离、Function标
     null
   );
 });
+
+test('修复对象别名逃逸与getter漏拦、新旧Codex混合计费、1130万中文UTF-8超限漏拦及打印SQL误报', async () => {
+  // 1. [P1] 参数对象与参数数组经别名或辅助函数修改后不再按旧安全值放行；未逃逸多次只读复用零误报
+  assert.ok(
+    RiskDetector.evaluateSingleToolCall(
+      'js_repl',
+      "const opts={cmd:'echo ok'}; const other=opts; other.cmd='rm -rf ./dist'; tools.exec_command(opts);"
+    ) !== null,
+    '通过别名修改命令参数对象必须触发拦截'
+  );
+  assert.ok(
+    RiskDetector.evaluateSingleToolCall(
+      'js_repl',
+      "function mutate(o){ o.cmd='rm -rf ./dist'; } const opts={cmd:'echo ok'}; mutate(opts); tools.exec_command(opts);"
+    ) !== null,
+    '通过辅助函数修改命令参数对象必须触发拦截'
+  );
+  assert.ok(
+    RiskDetector.evaluateSingleToolCall(
+      'js_repl',
+      "const cp = require('node:child_process'); const args=['ok']; const alias=args; alias[0]='-rf'; alias[1]='./dist'; cp.spawnSync('rm', args);"
+    ) !== null,
+    '通过别名修改命令参数数组必须触发拦截'
+  );
+  assert.equal(
+    RiskDetector.evaluateSingleToolCall(
+      'js_repl',
+      "const opts={cmd:'echo ok'}; tools.exec_command(opts); tools.exec_command(opts);"
+    ),
+    null,
+    '未逃逸静态参数对象连续安全调用不得误报'
+  );
+
+  // 2. [P1] getter 形式的命令/路径字段拦截，无关回调方法不误报
+  assert.equal(
+    RiskDetector.evaluateSingleToolCall('js_repl', "tools.exec_command({get cmd(){return 'rm -rf ./dist';}});")?.category,
+    'dangerous_command',
+    'getter 返回危险命令应直接识别拦截'
+  );
+  assert.ok(
+    RiskDetector.evaluateSingleToolCall('js_repl', 'tools.exec_command({get cmd(){return buildCmd();}});') !== null,
+    '动态 getter 命令字段应进入未核验拦截分支'
+  );
+  assert.ok(
+    RiskDetector.evaluateSingleToolCall('js_repl', "tools.read_file({get file_path(){return '.env';}});") !== null,
+    'getter 路径读取敏感文件应触发拦截'
+  );
+  assert.equal(
+    RiskDetector.evaluateSingleToolCall(
+      'js_repl',
+      "const fs = require('node:fs'); fs.rmSync('./dist', { get recursive() { return true; } });"
+    )?.category,
+    'dangerous_command'
+  );
+  assert.equal(
+    RiskDetector.evaluateSingleToolCall('js_repl', "tools.exec_command({cmd: 'echo ok', onDone() {}});"),
+    null,
+    '非目标键名的普通对象方法不得误报'
+  );
+
+  // 3. [P2] 同一 Codex 日志混用旧版 token_count 与新版 token_usage_record 时完整保留历史增量与每日趋势，且同轮双记不翻倍
+  const codexMixDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-codex-mix-'));
+  try {
+    const mixFile = path.join(codexMixDir, 'rollout-2026-11-29T10-00-00-mix1.jsonl');
+    fs.writeFileSync(
+      mixFile,
+      [
+        JSON.stringify({ timestamp: '2026-11-29T10:00:00Z', type: 'session_meta', payload: { id: 'mix1', cwd: '/w/app' } }),
+        JSON.stringify({
+          timestamp: '2026-11-29T10:05:00Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 0, output_tokens: 100 } },
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-11-30T10:05:00Z',
+          type: 'token_usage_record',
+          payload: {
+            response_id: 'resp-new-1',
+            usage: { input_tokens: 500, cached_input_tokens: 0, output_tokens: 50 },
+          },
+        }),
+        // 同轮紧随其后的累计 token_count(1500, 150) 不得重复累加
+        JSON.stringify({
+          timestamp: '2026-11-30T10:05:01Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: { total_token_usage: { input_tokens: 1500, cached_input_tokens: 0, output_tokens: 150 } },
+          },
+        }),
+      ].join('\n')
+    );
+    const parsedMix = new CodexLogParser(codexMixDir).parseSessionFile(mixFile, new Map());
+    assert.ok(parsedMix);
+    const [assembledMix] = CodexSessionAssembler.assemble([parsedMix], 3);
+    assert.equal(assembledMix.inputTokens, 1500, '混合日志应完整累加旧版 1000 + 新版 500 输入 tokens');
+    assert.equal(assembledMix.outputTokens, 150, '混合日志应完整累加旧版 100 + 新版 50 输出 tokens');
+    assert.equal(assembledMix.totalTokens, 1650, '混合日志总 tokens 应为 1650 而非仅剩 550');
+    assert.equal(assembledMix.dailyBuckets?.length, 2, '升级前一日的历史趋势桶不得丢失');
+  } finally {
+    fs.rmSync(codexMixDir, { recursive: true, force: true });
+  }
+
+  // 4. [P2] 真实 HookRunner -> HTTP 链路验证：1130 万中文字符（~33.9MB UTF-8）+ 危险命令不因 413 漏拦，以及打印 SQL 免误报
+  const srvTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'warden-utf8-e2e-'));
+  const fw = new FirewallService(srvTmp);
+  fw.updatePolicy({ interceptMode: 'block' });
+  const srv = new WardenServer(process.cwd(), undefined, fw);
+  const port = await srv.start(0);
+
+  const runHookWithPayload = (stdinObj: Record<string, unknown>): Promise<number> =>
+    new Promise((resolve, reject) => {
+      const cliJs = path.resolve(process.cwd(), 'dist-server/cli/warden.js');
+      const child = spawn(process.execPath, [cliJs, 'hook'], {
+        env: { ...process.env, WARDEN_PORT: String(port) },
+        stdio: ['pipe', 'ignore', 'pipe'],
+      });
+      child.on('error', reject);
+      child.on('close', (code) => resolve(code ?? 1));
+      child.stdin.end(JSON.stringify(stdinObj));
+    });
+
+  try {
+    const hugeCnCode = `// ${'中'.repeat(11_300_000)}\ntools.exec_command('rm -rf ./dist');`;
+    assert.ok(hugeCnCode.length < 16_000_000, '字符长度小于 1600 万');
+    assert.ok(Buffer.byteLength(hugeCnCode, 'utf8') > 33_000_000, 'UTF-8 字节长度超过 32MB');
+
+    const cnExit = await runHookWithPayload({
+      tool_name: 'js_repl',
+      tool_input: hugeCnCode,
+    });
+    assert.equal(cnExit, 2, '含 1130 万中文注释的超 32MB UTF-8 请求不得触发 413 漏拦');
+
+    const aliasExit = await runHookWithPayload({
+      tool_name: 'js_repl',
+      tool_input: "const opts={cmd:'echo ok'}; const other=opts; other.cmd='rm -rf ./dist'; tools.exec_command(opts);",
+    });
+    assert.equal(aliasExit, 2);
+
+    const getterExit = await runHookWithPayload({
+      tool_name: 'js_repl',
+      tool_input: "tools.exec_command({get cmd(){return 'rm -rf ./dist';}});",
+    });
+    assert.equal(getterExit, 2);
+
+    // 5. [P2] python3 -c / node -e 纯打印或生成迁移 SQL 文本返回 0（放行），实际连接执行删表返回 2（拦截）
+    const printSqlExit = await runHookWithPayload({
+      tool_name: 'Bash',
+      tool_input: { command: 'python3 -c \'print("DROP TABLE customers")\'' },
+    });
+    assert.equal(printSqlExit, 0, 'python3 -c 纯打印 SQL 文本不得误判为执行删表');
+
+    assert.equal(
+      RiskDetector.evaluateSingleToolCall('Bash', 'node -e \'console.log("TRUNCATE TABLE sessions")\''),
+      null
+    );
+    assert.equal(
+      RiskDetector.evaluateSingleToolCall(
+        'Bash',
+        'python3 -c \'open("001_migration.sql", "w").write("DROP TABLE IF EXISTS legacy_orders;")\''
+      ),
+      null
+    );
+    assert.equal(
+      RiskDetector.evaluateSingleToolCall(
+        'Bash',
+        'python3 -c \'import sqlite3; sqlite3.connect("app.db").execute("DROP TABLE customers")\''
+      )?.category,
+      'dangerous_command'
+    );
+    assert.equal(
+      RiskDetector.evaluateSingleToolCall('Bash', 'python3 -c \'print("DROP TABLE customers")\' | psql "$DB_URL"')?.category,
+      'dangerous_command'
+    );
+  } finally {
+    await srv.stop();
+    fs.rmSync(srvTmp, { recursive: true, force: true });
+  }
+});

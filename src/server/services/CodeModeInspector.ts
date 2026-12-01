@@ -421,6 +421,7 @@ export class CodeModeInspector {
     const localDeclaredFunctions = new Set<string>();
     const fnAliases = new Map<string, FnAliasEntry>(inherited ? inherited.fnAliases.entries() : []);
     const consumedRefTokenIndices = new Set<number>();
+    const safeReadObjArrTokenIndices = new Set<number>();
     const typeOnlyTokenIndices = new Set<number>();
     const deferredClosures: DeferredClosureCheck[] = [];
 
@@ -1221,6 +1222,9 @@ export class CodeModeInspector {
           const loopVars = CodeModeInspector.extractAssignedIdents(lhsTokens);
           let iterVal: EvaluatedExpr = { values: [], hasUnknownPart: true };
           if (headerTokens[ofOrInIdx].value === 'of') {
+            if (rhsHeaderTokens.length === 1 && rhsHeaderTokens[0].type === 'ident') {
+              safeReadObjArrTokenIndices.add(forOpenParenIdx + 1 + ofOrInIdx + 1);
+            }
             const arrCheck = evaluateArrayArg(rhsHeaderTokens, (n) => seqEnv.get(n) ?? { values: [], hasUnknownPart: true });
             if (!arrCheck.unresolved && arrCheck.elements.length > 0) {
               iterVal = { values: arrCheck.elements.slice(0, 16), hasUnknownPart: false };
@@ -1909,6 +1913,45 @@ export class CodeModeInspector {
         const closeParen = closeIndexOf(callInfo.openParenIdx);
         const argTokens = callInfo.overrideArgTokens ?? tokens.slice(callInfo.openParenIdx + 1, closeParen);
 
+        // 标记被已知工具调用直接只读消费的顶层单标识符参数，避免误将其当成引用逃逸而污染
+        if (!callInfo.overrideArgTokens && callInfo.openParenIdx + 1 < closeParen) {
+          const wrapper = callInfo.callWrapper ?? 'direct';
+          if (wrapper === 'direct' || wrapper === 'call') {
+            const argRanges: Array<[number, number]> = [];
+            let pD = 0;
+            let bD = 0;
+            let cD = 0;
+            let segStart = callInfo.openParenIdx + 1;
+            for (let k = callInfo.openParenIdx + 1; k < closeParen; k++) {
+              const tk = tokens[k];
+              if (tk.type === 'punct') {
+                if (tk.value === '(') pD += 1;
+                else if (tk.value === ')') pD = Math.max(0, pD - 1);
+                else if (tk.value === '[') bD += 1;
+                else if (tk.value === ']') bD = Math.max(0, bD - 1);
+                else if (tk.value === '{') cD += 1;
+                else if (tk.value === '}') cD = Math.max(0, cD - 1);
+                else if (tk.value === ',' && pD === 0 && bD === 0 && cD === 0) {
+                  argRanges.push([segStart, k]);
+                  segStart = k + 1;
+                }
+              }
+            }
+            argRanges.push([segStart, closeParen]);
+            const baseIdx = wrapper === 'call' ? 1 : 0;
+            const firstRange = argRanges[baseIdx];
+            if (firstRange && firstRange[1] - firstRange[0] === 1 && tokens[firstRange[0]]?.type === 'ident') {
+              safeReadObjArrTokenIndices.add(firstRange[0]);
+            }
+            if (callInfo.kind === 'shell' && CodeModeInspector.SPAWN_ARRAY_ARG_METHODS.has(callInfo.methodName)) {
+              const secondRange = argRanges[baseIdx + 1];
+              if (secondRange && secondRange[1] - secondRange[0] === 1 && tokens[secondRange[0]]?.type === 'ident') {
+                safeReadObjArrTokenIndices.add(secondRange[0]);
+              }
+            }
+          }
+        }
+
         if (inFunction) {
           deferredClosures.push({
             kind: callInfo.kind,
@@ -1970,6 +2013,28 @@ export class CodeModeInspector {
             consumedRefTokenIndices.add(idxMark);
           }
         }
+      }
+
+      // 对象/数组引用逃逸污染传播：一旦赋值给其他别名、装入容器、传给辅助函数或取属性（非已知工具调用直接只读入参），立即标记 tainted
+      if (
+        tok.type === 'ident' &&
+        !safeReadObjArrTokenIndices.has(i) &&
+        !paramTokenIndices.has(i) &&
+        tokens[i - 1]?.value !== '.' &&
+        tokens[i - 1]?.value !== '?.' &&
+        !(
+          directlyInEnclosingBrace &&
+          enclosingBraceKind === 'object' &&
+          tokens[i + 1]?.type === 'punct' &&
+          tokens[i + 1].value === ':' &&
+          !tokens[i + 1].isTernaryColon
+        ) &&
+        (objEnv.has(tok.value) || arrEnv.has(tok.value))
+      ) {
+        const storedObj = objEnv.get(tok.value);
+        if (storedObj) storedObj.tainted = true;
+        const storedArr = arrEnv.get(tok.value);
+        if (storedArr) storedArr.tainted = true;
       }
 
       flushDueEnvUpdates(i);
@@ -2044,7 +2109,12 @@ export class CodeModeInspector {
         if (p[0].value === '...' || p[0].value === '[') return true;
         const colon = CodeModeInspector.findTopLevelPunct(p, ':');
         if (colon === -1) {
-          if (p[0].type === 'ident' && p[0].value === 'recursive') return true;
+          if (p.length === 1 && p[0].type === 'ident' && p[0].value === 'recursive') return true;
+          if (p.length > 1) {
+            const accIdx = p[0]?.type === 'ident' && (p[0].value === 'get' || p[0].value === 'async') ? 1 : 0;
+            const kTok = p[accIdx];
+            if (!kTok || kTok.value === '[' || kTok.value === 'recursive') return true;
+          }
         } else {
           const kName = p[0].type === 'ident' || p[0].type === 'string' ? p[0].value : '';
           if (kName === 'recursive') {
@@ -4605,12 +4675,43 @@ export class CodeModeInspector {
 
       const colonIdx = CodeModeInspector.findTopLevelPunct(prop, ':');
       if (colonIdx === -1) {
-        if (prop.length === 1 && prop[0].type === 'ident' && targetKeys.includes(prop[0].value)) {
+        if (prop.length === 1 && prop[0].type === 'ident') {
+          if (targetKeys.includes(prop[0].value)) {
+            matchedTargetProp = true;
+            const res = lookupVar(prop[0].value);
+            values.push(...res.values);
+            if (res.hasUnknownPart || res.values.length === 0) {
+              unresolved = true;
+            }
+          }
+          continue;
+        }
+        // 处理对象 getter 访问器或动态方法属性（如 `{ get cmd() { return 'rm -rf ./dist'; } }` 或 `{ get ['cmd']() { ... } }`）
+        const isGetter = prop[0]?.type === 'ident' && prop[0].value === 'get' && prop.length >= 4;
+        const accIdx =
+          prop[0]?.type === 'ident' && (prop[0].value === 'get' || prop[0].value === 'set' || prop[0].value === 'async')
+            ? 1
+            : 0;
+        const keyTok = prop[accIdx];
+        const keyName = keyTok && (keyTok.type === 'ident' || keyTok.type === 'string') ? keyTok.value : '';
+        const hitsTargetKey = !keyName || targetKeys.includes(keyName);
+        if (hitsTargetKey) {
           matchedTargetProp = true;
-          const res = lookupVar(prop[0].value);
-          values.push(...res.values);
-          if (res.hasUnknownPart || res.values.length === 0) {
-            unresolved = true;
+          unresolved = true;
+          if (isGetter) {
+            const openBraceIdx = prop.findIndex((t, idx) => idx > accIdx && t.type === 'punct' && t.value === '{');
+            if (openBraceIdx >= 0 && prop[prop.length - 1]?.value === '}') {
+              const bodyTokens = prop.slice(openBraceIdx + 1, -1);
+              const retIdx = bodyTokens.findIndex((t) => t.type === 'ident' && t.value === 'return');
+              if (retIdx >= 0) {
+                const endRet = CodeModeInspector.findAssignmentEnd(bodyTokens, retIdx + 1);
+                const retExpr = bodyTokens.slice(retIdx + 1, endRet);
+                if (retExpr.length > 0) {
+                  const ev = CodeModeInspector.evaluateExprTokens(retExpr, lookupVar);
+                  values.push(...ev.values);
+                }
+              }
+            }
           }
         }
       } else {

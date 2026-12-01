@@ -103,9 +103,19 @@ export class CodexLogParser {
     const usages: CodexUsageRecord[] = [];
     const seenInFile = new Set<string>();
     const threadMax = { input: 0, cached: 0, output: 0, reasoning: 0 };
-    // 旧版日志没有 token_usage_record，只有 event_msg/token_count 里的累计用量：逐点计算增量以准确按日分摊并支持分叉去重
-    const prevLegacyTotal = { input: 0, cached: 0, output: 0, reasoning: 0 };
-    const legacyDeltas: Array<Omit<CodexUsageRecord, 'dedupKey'> & { cumulativeSignature: string }> = [];
+    // 统一维护文件内已入账的累计用量水位，支持旧版 token_count 与新版 token_usage_record 混合续写日志既不漏算历史增量也不重复计费
+    const accountedCumulative = { input: 0, cached: 0, output: 0, reasoning: 0 };
+    let lastTurnLegacySlot: {
+      usageIdx: number;
+      turnIdx: number;
+      ts: string;
+      input: number;
+      cached: number;
+      output: number;
+      reasoning: number;
+      curTotal: { input: number; cached: number; output: number; reasoning: number };
+    } | null = null;
+    const getCanonicalRoot = () => (isFork && rootSessionId === fileStem ? fileStem.split('_')[0] : rootSessionId);
     const toolCalls: ToolCallSample[] = [];
 
     const { rowCount, truncated } = FileScanHelper.forEachJsonLine(
@@ -145,6 +155,7 @@ export class CodexLogParser {
           }
         } else if (type === 'turn_context') {
           turnCount += 1;
+          lastTurnLegacySlot = null;
           if (typeof payload.cwd === 'string' && payload.cwd && projectPath === 'unknown') {
             projectPath = payload.cwd;
           }
@@ -152,6 +163,22 @@ export class CodexLogParser {
             model = payload.model;
           }
         } else if (type === 'token_usage_record') {
+          const threadUsage = (
+            payload.thread_token_usage && typeof payload.thread_token_usage === 'object'
+              ? payload.thread_token_usage
+              : null
+          ) as Record<string, unknown> | null;
+          const threadIn = threadUsage ? Math.max(0, Number(threadUsage.input_tokens || 0)) : 0;
+          const threadCached = threadUsage ? Math.max(0, Number(threadUsage.cached_input_tokens || 0)) : 0;
+          const threadOut = threadUsage ? Math.max(0, Number(threadUsage.output_tokens || 0)) : 0;
+          const threadReas = threadUsage ? Math.max(0, Number(threadUsage.reasoning_output_tokens || 0)) : 0;
+          if (threadUsage) {
+            threadMax.input = Math.max(threadMax.input, threadIn);
+            threadMax.cached = Math.max(threadMax.cached, threadCached);
+            threadMax.output = Math.max(threadMax.output, threadOut);
+            threadMax.reasoning = Math.max(threadMax.reasoning, threadReas);
+          }
+
           const usage = (payload.usage && typeof payload.usage === 'object' ? payload.usage : null) as Record<
             string,
             unknown
@@ -175,21 +202,36 @@ export class CodexLogParser {
 
             if (!seenInFile.has(record.dedupKey)) {
               seenInFile.add(record.dedupKey);
-              usages.push(record);
               peakContextTokens = Math.max(peakContextTokens, record.input);
-            }
-          }
 
-          const threadUsage = (
-            payload.thread_token_usage && typeof payload.thread_token_usage === 'object'
-              ? payload.thread_token_usage
-              : null
-          ) as Record<string, unknown> | null;
-          if (threadUsage) {
-            threadMax.input = Math.max(threadMax.input, Number(threadUsage.input_tokens || 0));
-            threadMax.cached = Math.max(threadMax.cached, Number(threadUsage.cached_input_tokens || 0));
-            threadMax.output = Math.max(threadMax.output, Number(threadUsage.output_tokens || 0));
-            threadMax.reasoning = Math.max(threadMax.reasoning, Number(threadUsage.reasoning_output_tokens || 0));
+              const matchesPrecedingLegacyInTurn =
+                lastTurnLegacySlot !== null &&
+                lastTurnLegacySlot.turnIdx === turnCount &&
+                ((threadUsage !== null &&
+                  threadIn === lastTurnLegacySlot.curTotal.input &&
+                  threadCached === lastTurnLegacySlot.curTotal.cached &&
+                  threadOut === lastTurnLegacySlot.curTotal.output &&
+                  threadReas === lastTurnLegacySlot.curTotal.reasoning) ||
+                  (threadUsage === null &&
+                    lastTurnLegacySlot.input === record.input &&
+                    lastTurnLegacySlot.cached === record.cached &&
+                    lastTurnLegacySlot.output === record.output &&
+                    lastTurnLegacySlot.reasoning === record.reasoning &&
+                    Boolean(ts) &&
+                    ts === lastTurnLegacySlot.ts));
+
+              if (matchesPrecedingLegacyInTurn && lastTurnLegacySlot) {
+                usages[lastTurnLegacySlot.usageIdx] = record;
+                lastTurnLegacySlot = null;
+              } else {
+                usages.push(record);
+                lastTurnLegacySlot = null;
+                accountedCumulative.input = Math.max(accountedCumulative.input + record.input, threadIn);
+                accountedCumulative.cached = Math.max(accountedCumulative.cached + record.cached, threadCached);
+                accountedCumulative.output = Math.max(accountedCumulative.output + record.output, threadOut);
+                accountedCumulative.reasoning = Math.max(accountedCumulative.reasoning + record.reasoning, threadReas);
+              }
+            }
           }
         } else if (type === 'event_msg' && payload.type === 'token_count') {
           const info = (payload.info && typeof payload.info === 'object' ? payload.info : null) as Record<
@@ -214,28 +256,51 @@ export class CodexLogParser {
             const curOut = Math.max(0, Number(total.output_tokens || 0));
             const curReas = Math.max(0, Number(total.reasoning_output_tokens || 0));
 
-            const dIn = Math.max(0, curIn - prevLegacyTotal.input);
-            const dCached = Math.max(0, curCached - prevLegacyTotal.cached);
-            const dOut = Math.max(0, curOut - prevLegacyTotal.output);
-            const dReas = Math.max(0, curReas - prevLegacyTotal.reasoning);
+            threadMax.input = Math.max(threadMax.input, curIn);
+            threadMax.cached = Math.max(threadMax.cached, curCached);
+            threadMax.output = Math.max(threadMax.output, curOut);
+            threadMax.reasoning = Math.max(threadMax.reasoning, curReas);
 
-            prevLegacyTotal.input = Math.max(prevLegacyTotal.input, curIn);
-            prevLegacyTotal.cached = Math.max(prevLegacyTotal.cached, curCached);
-            prevLegacyTotal.output = Math.max(prevLegacyTotal.output, curOut);
-            prevLegacyTotal.reasoning = Math.max(prevLegacyTotal.reasoning, curReas);
+            const dIn = Math.max(0, curIn - accountedCumulative.input);
+            const dCached = Math.max(0, curCached - accountedCumulative.cached);
+            const dOut = Math.max(0, curOut - accountedCumulative.output);
+            const dReas = Math.max(0, curReas - accountedCumulative.reasoning);
+
+            accountedCumulative.input = Math.max(accountedCumulative.input, curIn);
+            accountedCumulative.cached = Math.max(accountedCumulative.cached, curCached);
+            accountedCumulative.output = Math.max(accountedCumulative.output, curOut);
+            accountedCumulative.reasoning = Math.max(accountedCumulative.reasoning, curReas);
 
             if (dIn + dCached + dOut + dReas > 0) {
-              legacyDeltas.push({
-                cumulativeSignature: `${ts}|${prevLegacyTotal.input}|${prevLegacyTotal.cached}|${prevLegacyTotal.output}|${prevLegacyTotal.reasoning}`,
-                timestamp: ts,
-                model,
-                input: dIn,
-                cached: dCached,
-                output: dOut,
-                reasoning: dReas,
-              });
-              if (!last) {
-                peakContextTokens = Math.max(peakContextTokens, dIn);
+              const cumulativeSignature = `${ts}|${accountedCumulative.input}|${accountedCumulative.cached}|${accountedCumulative.output}|${accountedCumulative.reasoning}`;
+              const dedupKey = ts
+                ? `legacy_tc|${cumulativeSignature}`
+                : `legacy_tc|${getCanonicalRoot()}|${cumulativeSignature}`;
+              if (!seenInFile.has(dedupKey)) {
+                seenInFile.add(dedupKey);
+                const usageIdx = usages.length;
+                usages.push({
+                  dedupKey,
+                  timestamp: ts,
+                  model,
+                  input: dIn,
+                  cached: dCached,
+                  output: dOut,
+                  reasoning: dReas,
+                });
+                lastTurnLegacySlot = {
+                  usageIdx,
+                  turnIdx: turnCount,
+                  ts,
+                  input: dIn,
+                  cached: dCached,
+                  output: dOut,
+                  reasoning: dReas,
+                  curTotal: { ...accountedCumulative },
+                };
+                if (!last) {
+                  peakContextTokens = Math.max(peakContextTokens, dIn);
+                }
               }
             }
           }
@@ -305,25 +370,9 @@ export class CodexLogParser {
       // 忽略读取文件状态异常
     }
 
-    // 旧版日志：没有 token_usage_record 时，采用每次累计值增长的增量记录，按时间戳与累计水位去重以消除分叉重复计费并准确分天
-    if (usages.length === 0 && legacyDeltas.length > 0) {
-      const canonicalRoot = isFork && rootSessionId === fileStem ? fileStem.split('_')[0] : rootSessionId;
-      for (const delta of legacyDeltas) {
-        const dedupKey = delta.timestamp
-          ? `legacy_tc|${delta.cumulativeSignature}`
-          : `legacy_tc|${canonicalRoot}|${delta.cumulativeSignature}`;
-        if (!seenInFile.has(dedupKey)) {
-          seenInFile.add(dedupKey);
-          usages.push({
-            dedupKey,
-            timestamp: delta.timestamp || updatedAt || startedAt,
-            model: delta.model,
-            input: delta.input,
-            cached: delta.cached,
-            output: delta.output,
-            reasoning: delta.reasoning,
-          });
-        }
+    for (const u of usages) {
+      if (!u.timestamp) {
+        u.timestamp = updatedAt || startedAt;
       }
     }
 
