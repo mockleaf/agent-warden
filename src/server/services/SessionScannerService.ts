@@ -183,6 +183,16 @@ export class SessionScannerService {
     interceptEvents: InterceptEvent[],
     hookSnippets: DashboardSnapshot['hookSnippets']
   ): DashboardSnapshot {
+    const { sessions, scanDurationMs, scanConfigKey, disabledSet } = this.scanSessions(policy);
+    this.lastScanState = { scannedAtMs: Date.now(), scanConfigKey, sessions, scanDurationMs };
+    const snapshot = this.aggregateSnapshot(sessions, policy, disabledSet, interceptEvents, hookSnippets, scanDurationMs);
+    const fullStateKey = SessionScannerService.buildFullStateKey(scanConfigKey, policy, interceptEvents, hookSnippets);
+    this.lastSnapshotCache = { createdAtMs: Date.now(), fullStateKey, snapshot };
+    return snapshot;
+  }
+
+  /** 仪表盘和 CLI 共用同一套扫描与去重逻辑，导出不受 recentSessions 的 1500 条上限影响。 */
+  public scanSessions(policy: FirewallPolicy) {
     const startMs = Date.now();
     this.oversizedSessionFiles.clear();
     const pricingVersion = PricingCalculator.refreshOverrides();
@@ -311,17 +321,7 @@ export class SessionScannerService {
 
     const scanDurationMs = Date.now() - startMs;
     const scanConfigKey = SessionScannerService.buildScanConfigKey(policy, pricingVersion);
-    this.lastScanState = {
-      scannedAtMs: Date.now(),
-      scanConfigKey,
-      sessions,
-      scanDurationMs,
-    };
-
-    const snapshot = this.aggregateSnapshot(sessions, policy, disabledSet, interceptEvents, hookSnippets, scanDurationMs);
-    const fullStateKey = SessionScannerService.buildFullStateKey(scanConfigKey, policy, interceptEvents, hookSnippets);
-    this.lastSnapshotCache = { createdAtMs: Date.now(), fullStateKey, snapshot };
-    return snapshot;
+    return { sessions, scanDurationMs, scanConfigKey, disabledSet, oversizedCount: this.oversizedSessionFiles.size };
   }
 
   private static refreshActiveFlag(summary: SessionSummary, mtimeMs: number): void {

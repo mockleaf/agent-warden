@@ -71,6 +71,15 @@ node dist-server/cli/warden.js status  # 在终端直接输出本机账单与风
 >
 > `match` 为模型名子串（不区分大小写），按顺序命中第一条规则。
 
+## 导出会话用量
+
+```bash
+node dist-server/cli/warden.js export --format csv > sessions.csv
+node dist-server/cli/warden.js export --format json --plain-projects > sessions.json
+```
+
+命令在本地运行，按会话逐行导出所有已启用工具的用量，不受面板 1500 条展示上限影响。每次导出默认用 `Workspace #1`、`Workspace #2` 等代替项目名，加上 `--plain-projects` 可保留项目名。两种格式均不包含项目路径、会话 ID、标题及风险详情。详见[字段说明和离线分析示例](docs/session-export.md)。
+
 ## 接入真实 AI 实时拦截（`PreToolUse`）
 
 打开“防闯祸防火墙”页，点击对应客户端旁的 **「一键接入」** 即可自动备份原配置（`.warden.bak`，保留软链接指向）并安全合并钩子：
@@ -95,7 +104,7 @@ node dist-server/cli/warden.js status  # 在终端直接输出本机账单与风
 ## 开发与打包
 
 ```bash
-pnpm test          # 构建并运行全部 58 项单元与集成测试套件
+pnpm test          # 构建并运行全部单元与集成测试
 pnpm run dev       # 后端 + Vite 热更新开发模式
 pnpm run dist      # 在本机打包桌面安装程序
 ```

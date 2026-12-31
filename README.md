@@ -71,6 +71,15 @@ node dist-server/cli/warden.js status  # instant one-shot terminal summary
 >
 > `match` is a case-insensitive substring of the model name; the first matching rule wins.
 
+## Export session usage
+
+```bash
+node dist-server/cli/warden.js export --format csv > sessions.csv
+node dist-server/cli/warden.js export --format json --plain-projects > sessions.json
+```
+
+The export runs locally and writes one row per session for all enabled providers, including sessions beyond the dashboard's 1,500-row limit. Projects appear as `Workspace #1`, `Workspace #2`, etc. within each export. Use `--plain-projects` to include project names. Both formats omit paths, session IDs, titles and risk details. See [working with session exports](docs/session-export.md) for field definitions and offline examples.
+
 ## Connect Real-Time Guardrails (`PreToolUse`)
 
 Open the **Live Firewall** tab and click **1-Click Connect** next to any detected agent — Agent Warden automatically backs up your original config (`.warden.bak`, preserving dotfile symlinks) and merges only its own fail-safe `PreToolUse` entry:
@@ -96,14 +105,14 @@ All targets use the standard `PreToolUse` command hook protocol (`exit 2` + `std
 
 - `src/server/services/` — `SessionScannerService`, `ClaudeLogParser`, `CodexLogParser`, `CodexSessionAssembler`, `AntigravityLogParser`, `MultiAgentLogParser`, `SqliteSessionParser`, `PricingCalculator`, `RiskDetector`, `CodeModeInspector`, `FirewallService`, `HookInstallerService`, `SessionRiskTracker`, `RuntimeSecurityHelper`
 - `src/server/controllers/` — thin loopback HTTP + Server-Sent Events controller
-- `src/cli/` — zero-dependency `agent-warden` / `warden` CLI (`serve`, `hook`, `status`)
+- `src/cli/` — zero-dependency `agent-warden` / `warden` CLI (`serve`, `hook`, `status`, `export`)
 - `electron/` — native desktop shell, tray ticker, and instant intercept window popup
 - `src/client/` — React 19 + Tailwind CSS v4 dashboard
 
 ## Development
 
 ```bash
-pnpm test          # strict TypeScript build + 58 unit & integration suites
+pnpm test          # strict TypeScript build + unit & integration tests
 pnpm run dev       # backend + Vite hot reload
 pnpm run dist      # package native desktop installer locally
 ```
