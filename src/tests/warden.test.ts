@@ -6,6 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { HookRunner } from '../cli/HookRunner.js';
+import { exportSessionUsage } from '../cli/SessionExport.js';
 import { WardenServer } from '../server/WardenServer.js';
 import { AntigravityLogParser } from '../server/services/AntigravityLogParser.js';
 import { ClaudeLogParser } from '../server/services/ClaudeLogParser.js';
@@ -115,7 +116,38 @@ test('CodexSessionAssembler 跨文件去重：分叉子文件复制的父会话�
   assert.equal(child.toolCallCount, 1, '子文件只计自身新增的工具调用');
   assert.equal(child.title, '父任务标题', '分叉子文件仍应继承可读标题');
 
+  const exported = JSON.parse(exportSessionUsage([parent, child], 'json'));
+  assert.equal(exported[0].project, 'Workspace #1');
+  assert.equal(exported[1].project, 'Workspace #1');
+  assert.equal(exported[1].totalTokens, 550);
+  assert.equal(exported[1].estimatedCostUsd, child.estimatedCostUsd);
+  assert.doesNotMatch(JSON.stringify(exported), /my-app|parent123|父任务标题|riskFindings/);
+
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('会话导出应转义 CSV 特殊字符、防止公式注入并保留 JSON 原值', () => {
+  const session = {
+    id: 'private-id', provider: 'codex' as const, title: 'private-title', projectPath: '/private-path',
+    projectName: 'tools, "one"\r\ntwo', model: '=1+1', startedAt: '2026-12-01', updatedAt: '2026-12-02',
+    isActive: false, turnCount: 1, toolCallCount: 0, inputTokens: 100, cachedInputTokens: 30,
+    outputTokens: 20, reasoningTokens: 5, totalTokens: 120, contextWindowLimit: 0, peakContextTokens: 0,
+    estimatedCostUsd: 0.001, cacheSavedUsd: 0.0001, usageTruncated: true, riskFindings: [],
+  };
+  const header = exportSessionUsage([], 'csv');
+  assert.equal(header, 'provider,project,model,startedAt,updatedAt,inputTokens,cachedInputTokens,outputTokens,totalTokens,estimatedCostUsd,cacheSavedUsd,usageTruncated\r\n');
+  assert.deepEqual(JSON.parse(exportSessionUsage([], 'json')), []);
+  assert.equal(exportSessionUsage([session], 'csv', true),
+    header + `codex,"tools, ""one""\r\ntwo",'=1+1,2026-12-01,2026-12-02,100,30,20,120,0.001,0.0001,true\r\n`);
+  const [row] = JSON.parse(exportSessionUsage([session], 'json', true));
+  assert.equal(row.project, session.projectName);
+  const nested = JSON.parse(exportSessionUsage([{ ...session, projectName: 'private-parent/demo' }], 'json', true));
+  assert.equal(nested[0].project, 'demo');
+  assert.equal(row.model, session.model);
+  assert.doesNotMatch(JSON.stringify(row), /private/);
+  const rows = JSON.parse(exportSessionUsage([session, { ...session, projectPath: '/other' }], 'json'));
+  assert.equal(rows[0].project, 'Workspace #1');
+  assert.equal(rows[1].project, 'Workspace #2');
 });
 
 test('AntigravityLogParser 应能从工具调用路径反推真实项目名并忽略隐藏目录', () => {
@@ -1536,6 +1568,7 @@ test('修复钩子串组污染、20000 行长日志完整计费、1601 会话时
       bulkFw.buildHookSnippets(process.cwd())
     );
     assert.equal(bulkSnap.recentSessions.length, 1500);
+    assert.equal(bulkScanner.scanSessions(bulkFw.getPolicy()).sessions.length, 1601);
     assert.equal(bulkSnap.dailyTrend[bulkSnap.dailyTrend.length - 1]?.costUsd, 1601);
     assert.equal(bulkSnap.windowSummaries?.today.estimatedCostUsd, 1601, '今日窗口总额应基于全量 1601 条会话计算');
     assert.equal(bulkSnap.windowSummaries?.['14d'].estimatedCostUsd, 1601, '近 14 天卡片总额应与趋势图 $1601 完全一致');

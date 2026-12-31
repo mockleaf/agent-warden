@@ -2,10 +2,12 @@
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { WardenServer } from '../server/WardenServer.js';
 import { FirewallService } from '../server/services/FirewallService.js';
 import { SessionScannerService } from '../server/services/SessionScannerService.js';
 import { HookRunner } from './HookRunner.js';
+import { exportSessionUsage } from './SessionExport.js';
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(currentDir, '..', '..');
@@ -24,7 +26,7 @@ function openBrowserCrossPlatform(url: string): void {
 }
 
 /**
- * Warden 命令行入口：支持 `serve`（启动可视化雷达）、`hook`（工具执行前拦截）、`status`（终端速览）
+ * Warden 命令行入口：支持 `serve`（启动可视化雷达）、`hook`（工具执行前拦截）、`status`（终端速览）、`export`（导出用量）
  */
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -36,6 +38,30 @@ async function main(): Promise<void> {
   if (subcommand === 'hook') {
     const code = await HookRunner.runFromStdin(explicitPort);
     process.exit(code);
+  }
+
+  if (subcommand === 'export') {
+    let format: string | undefined;
+    let plainProjects: boolean | undefined;
+    try {
+      const { values } = parseArgs({
+        args: args.slice(1),
+        options: { format: { type: 'string' }, 'plain-projects': { type: 'boolean' } },
+      });
+      format = values.format;
+      plainProjects = values['plain-projects'];
+    } catch {
+      // 无效参数与缺失格式统一输出用法，不污染重定向的 stdout。
+    }
+    if (format !== 'csv' && format !== 'json') {
+      console.error('Usage: agent-warden export --format csv|json [--plain-projects]');
+      process.exitCode = 1;
+      return;
+    }
+    const { sessions, oversizedCount } = new SessionScannerService().scanSessions(new FirewallService().getPolicy());
+    if (oversizedCount) console.error(`Skipped ${oversizedCount} oversized session file(s).`);
+    process.stdout.write(exportSessionUsage(sessions, format, plainProjects));
+    return;
   }
 
   if (subcommand === 'status') {
